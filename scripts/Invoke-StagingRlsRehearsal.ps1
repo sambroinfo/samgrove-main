@@ -15,7 +15,7 @@
     - Runs ordered rollback (`0002_down` -> lockout check -> `0001_down`).
     - On any failure, preserves `samgrove_rls_staging` for diagnostics while
       guaranteeing global cleanup of secrets, `SecureString`, env vars, proxy PID,
-      temp files, and PowerShell history—explicitly reporting any cleanup error.
+      temp files, and PowerShell history -- explicitly reporting any cleanup error.
 
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Invoke-StagingRlsRehearsal.ps1 `
@@ -58,20 +58,58 @@ $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 # Disable persistent PSReadLine disk history for this session
 if (Get-Module -Name PSReadLine) {
-  if ((Get-Command Set-PSReadLineOption).Parameters.ContainsKey("HistorySaveStyle")) {
+  $psrlCmd = Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue
+  if ($psrlCmd -and $psrlCmd.Parameters.ContainsKey("HistorySaveStyle")) {
     Set-PSReadLineOption -HistorySaveStyle SaveNothing
   } else {
     Write-Warning "Older PSReadLine detected; avoid pasting literal secrets into interactive prompts."
   }
 }
 
+function Invoke-NativeSafe {
+  param(
+    [Parameter(Mandatory = $true)][string]$FilePath,
+    [Parameter()][string[]]$ArgumentList = @(),
+    [Parameter()][string]$StdinText = $null,
+    [switch]$SuppressStderr
+  )
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    if ($null -ne $StdinText) {
+      if ($SuppressStderr) {
+        $rawOut = @($StdinText | & $FilePath @ArgumentList 2>$null)
+      } else {
+        $rawOut = @($StdinText | & $FilePath @ArgumentList)
+      }
+    } else {
+      if ($SuppressStderr) {
+        $rawOut = @(& $FilePath @ArgumentList 2>$null)
+      } else {
+        $rawOut = @(& $FilePath @ArgumentList)
+      }
+    }
+    $exitCode = $LASTEXITCODE
+    return @{
+      ExitCode = $exitCode
+      Output   = @($rawOut | Where-Object { $null -ne $_ })
+    }
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+
 function Set-PgPasswordFromSecureString {
   param([Parameter(Mandatory = $true)][System.Security.SecureString]$SecureValue)
-  $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureValue)
+  $bstr = [IntPtr]::Zero
   try {
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureValue)
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
   } finally {
-    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    if ($bstr -ne [IntPtr]::Zero) {
+      [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+      $bstr = [IntPtr]::Zero
+    }
   }
 }
 
@@ -88,7 +126,7 @@ function Invoke-StagingSqlFile {
     throw "ABORT: SQL script not found: $SqlRelativePath"
   }
   $psqlPath = $SqlRelativePath -replace '\\', '/'
-  @"
+  $sqlBody = @"
 DO `$`$
 BEGIN
   IF current_database() <> 'samgrove_rls_staging' THEN
@@ -96,9 +134,11 @@ BEGIN
   END IF;
 END `$`$;
 \i $psqlPath
-"@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) {
-    throw "SQL file execution failed for $SqlRelativePath (exit code $LASTEXITCODE)."
+"@
+  $res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlBody
+  $res.Output | ForEach-Object { Write-Host $_ }
+  if ($res.ExitCode -ne 0) {
+    throw "SQL file execution failed for $SqlRelativePath (exit code $($res.ExitCode))."
   }
 }
 
@@ -109,37 +149,74 @@ function Invoke-NegativePsqlCheck {
     [string]$User = "samgrove_app_runtime"
   )
   Assert-LoopbackTarget
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    Write-Host "Running denied check: $Description" -ForegroundColor Cyan
-    $SqlInput | & psql -X -h $env:PGHOST -p $env:PGPORT -U $User -d samgrove_rls_staging -v ON_ERROR_STOP=1
-    if ($LASTEXITCODE -eq 0) {
-      throw "SECURITY FAILURE: Statement unexpectedly succeeded ($Description)."
-    }
-  } finally {
-    $ErrorActionPreference = $prevEap
+  Write-Host "Running denied check: $Description" -ForegroundColor Cyan
+  $res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", $User, "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $SqlInput
+  $res.Output | ForEach-Object { Write-Host $_ }
+  if ($res.ExitCode -eq 0) {
+    throw "SECURITY FAILURE: Statement unexpectedly succeeded ($Description)."
   }
 }
 
-# Pre-flight tool verification
-foreach ($tool in @("node", "npm", "psql", "gcloud")) {
+# Pre-flight non-production instance name check & tool verification
+$connParts = $InstanceConnectionName -split ':'
+if ($connParts[0] -match '(^|-)(prod|production)($|-)' -or $connParts[2] -match '(^|-)(prod|production)($|-)') {
+  throw "ABORT: InstanceConnectionName indicates production ('$InstanceConnectionName')."
+}
+if (Test-Path "Env:SAMGROVE_RLS_ENFORCED") {
+  $preRls = "$((Get-Item Env:SAMGROVE_RLS_ENFORCED).Value)"
+  if (-not [string]::IsNullOrEmpty($preRls)) {
+    if ([string]::IsNullOrWhiteSpace($preRls) -or ($preRls.Trim().ToLowerInvariant() -notin @("false", "0", "no", "off"))) {
+      throw "ABORT: SAMGROVE_RLS_ENFORCED is pre-set in environment; clear or run Test-StagingRlsPreflight.ps1 first."
+    }
+  }
+}
+
+foreach ($tool in @("node", "npm", "npx", "psql", "gcloud")) {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
     throw "ABORT: Required tool '$tool' not found on PATH."
   }
 }
+$tsxCheck = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--version")
+if ($tsxCheck.ExitCode -ne 0) {
+  throw "ABORT: 'npx --no-install tsx --version' failed (run 'npm ci' first)."
+}
 $proxyCmd = Get-Command cloud-sql-proxy, cloud-sql-proxy.exe, cloud_sql_proxy.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 $proxyExe = if ($proxyCmd) {
-  $proxyCmd.FullName
+  $proxyCmd.Source
 } elseif (Test-Path ".\cloud-sql-proxy.exe") {
   (Resolve-Path ".\cloud-sql-proxy.exe").Path
 } else {
   throw "ABORT: cloud-sql-proxy.exe not found on PATH or in repository root."
 }
 
-$existingListener = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-if ($existingListener.Count -gt 0) {
-  throw "ABORT: Local port $Port is already listening (PID $($existingListener[0].OwningProcess)). Stop the local listener or choose a different -Port."
+if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+  $existingListener = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+  if ($existingListener.Count -gt 0) {
+    throw "ABORT: Local port $Port is already listening (PID $($existingListener[0].OwningProcess)). Stop the local listener or choose a different -Port."
+  }
+} else {
+  $activeListeners = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $Port })
+  if ($activeListeners.Count -gt 0) {
+    throw "ABORT: Loopback port $Port is already listening. Stop the local listener or choose a different -Port."
+  }
+}
+
+# Capture original PG* variables so finally restores user environment accurately
+$trackedOriginalEnvVars = @("PGHOST", "PGPORT", "PGPASSWORD")
+$originalEnvState = @{}
+foreach ($varName in $trackedOriginalEnvVars) {
+  $envItemPath = "Env:$varName"
+  if (Test-Path $envItemPath) {
+    $originalEnvState[$varName] = @{
+      Existed = $true
+      Value   = (Get-Item -Path $envItemPath).Value
+    }
+  } else {
+    $originalEnvState[$varName] = @{
+      Existed = $false
+      Value   = $null
+    }
+  }
 }
 
 # Global lifecycle tracking variables for outer try/finally
@@ -154,21 +231,15 @@ try {
   # ---------------------------------------------------------------------------
   # 1. Verify gcloud ADC and launch isolated loopback Cloud SQL Auth Proxy
   # ---------------------------------------------------------------------------
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    & gcloud auth application-default print-access-token 2>$null | Out-Null
-    $adcExit = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-  if ($adcExit -ne 0) {
+  $adcCheck = Invoke-NativeSafe -FilePath "gcloud" -ArgumentList @("auth", "application-default", "print-access-token") -SuppressStderr
+  if ($adcCheck.ExitCode -ne 0) {
     throw "ABORT: Google Cloud ADC token missing or expired. Run 'gcloud auth application-default login' first."
   }
 
   $runSuffix = "{0}_{1}" -f $PID, ([guid]::NewGuid().ToString("N").Substring(0, 8))
-  $proxyOutLog = Join-Path $env:TEMP "samgrove_proxy_out_${runSuffix}.log"
-  $proxyErrLog = Join-Path $env:TEMP "samgrove_proxy_err_${runSuffix}.log"
+  $tempRoot = if ([string]::IsNullOrWhiteSpace($env:TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:TEMP }
+  $proxyOutLog = Join-Path $tempRoot "samgrove_proxy_out_${runSuffix}.log"
+  $proxyErrLog = Join-Path $tempRoot "samgrove_proxy_err_${runSuffix}.log"
   $tempFiles.Add($proxyOutLog)
   $tempFiles.Add($proxyErrLog)
 
@@ -209,23 +280,30 @@ try {
   $env:PGHOST = "127.0.0.1"
   $env:PGPORT = "$Port"
   $AdminSecure = Read-Host -Prompt "Enter ai_studio_admin password (hidden)" -AsSecureString
+  if ($null -eq $AdminSecure -or $AdminSecure.Length -eq 0) {
+    throw "ABORT: Empty ai_studio_admin password provided."
+  }
   Set-PgPasswordFromSecureString -SecureValue $AdminSecure
 
-  @'
+  $sqlAdminCheck = @'
 SELECT current_user, current_database(), version();
 SELECT rolname, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
 FROM pg_roles
 WHERE rolname IN ('ai_studio_admin', 'ai_studio_app_user', 'samgrove_app_runtime');
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d postgres -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Admin connectivity verification failed." }
+'@
+  $adminConnRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlAdminCheck
+  $adminConnRes.Output | ForEach-Object { Write-Host $_ }
+  if ($adminConnRes.ExitCode -ne 0) { throw "Admin connectivity verification failed." }
 
   Write-Host "Inspecting Cloud SQL logging, audit, and query-statistics configuration..." -ForegroundColor Cyan
-  $loggingFlagsRaw = @(@'
+  $sqlLoggingFlags = @'
 SELECT name || '=' || setting
 FROM pg_settings
 WHERE name IN (
   'log_statement',
   'log_min_duration_statement',
+  'log_min_duration_sample',
+  'log_statement_sample_rate',
   'log_min_error_statement',
   'log_error_verbosity',
   'log_parameter_max_length',
@@ -233,66 +311,80 @@ WHERE name IN (
   'cloudsql.enable_pgaudit',
   'pgaudit.log',
   'pgaudit.log_parameter',
+  'pgaudit.log_statement_once',
   'pg_stat_statements.track',
+  'pg_stat_statements.track_utility',
   'password_encryption'
 )
 ORDER BY name;
-'@ | & psql -X -A -t -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d postgres -v ON_ERROR_STOP=1)
-  if ($LASTEXITCODE -ne 0) { throw "Failed to inspect server pg_settings logging flags." }
+'@
+  $flagsRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-A", "-t", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlLoggingFlags
+  if ($flagsRes.ExitCode -ne 0) { throw "Failed to inspect server pg_settings logging flags." }
 
-  $loggingFlagsRaw | ForEach-Object { Write-Host "  $_" }
+  $flagsRes.Output | ForEach-Object { Write-Host "  $_" }
   $flagMap = @{}
-  foreach ($line in $loggingFlagsRaw) {
+  foreach ($line in $flagsRes.Output) {
     if ("$line" -match '^([^=]+)=(.*)$') { $flagMap[$Matches[1]] = $Matches[2].Trim() }
   }
 
   $riskyLogging = @()
-  if ($flagMap.ContainsKey('log_statement') -and $flagMap['log_statement'] -in @('ddl', 'mod', 'all')) {
+  if (-not $flagMap.ContainsKey('log_statement')) {
+    $riskyLogging += "log_statement=<missing>"
+  } elseif ($flagMap['log_statement'] -in @('ddl', 'mod', 'all')) {
     $riskyLogging += "log_statement=$($flagMap['log_statement'])"
   }
-  if ($flagMap.ContainsKey('log_min_duration_statement') -and $flagMap['log_min_duration_statement'] -ne '-1') {
+  if (-not $flagMap.ContainsKey('log_min_duration_statement')) {
+    $riskyLogging += "log_min_duration_statement=<missing>"
+  } elseif ($flagMap['log_min_duration_statement'] -ne '-1') {
     $riskyLogging += "log_min_duration_statement=$($flagMap['log_min_duration_statement'])"
   }
-  if (
-    $flagMap.ContainsKey('log_parameter_max_length_on_error') -and
-    $flagMap['log_parameter_max_length_on_error'] -ne '0' -and
-    (-not $flagMap.ContainsKey('log_min_error_statement') -or $flagMap['log_min_error_statement'] -notin @('fatal', 'panic'))
-  ) {
-    $errLevel = if ($flagMap.ContainsKey('log_min_error_statement')) { $flagMap['log_min_error_statement'] } else { 'error' }
-    $riskyLogging += "log_parameter_max_length_on_error=$($flagMap['log_parameter_max_length_on_error']) (log_min_error_statement=$errLevel)"
+  if ($flagMap.ContainsKey('log_min_duration_sample') -and $flagMap['log_min_duration_sample'] -ne '-1') {
+    $riskyLogging += "log_min_duration_sample=$($flagMap['log_min_duration_sample'])"
+  }
+  $errStmt = if ($flagMap.ContainsKey('log_min_error_statement')) { $flagMap['log_min_error_statement'] } else { '<missing>' }
+  $errParamLen = if ($flagMap.ContainsKey('log_parameter_max_length_on_error')) { $flagMap['log_parameter_max_length_on_error'] } else { '<missing>' }
+  if ($errParamLen -eq '<missing>' -or $errStmt -eq '<missing>') {
+    $riskyLogging += "log_parameter_max_length_on_error=$errParamLen (log_min_error_statement=$errStmt)"
+  } elseif ($errParamLen -ne '0' -and ($errStmt -notin @('fatal', 'panic'))) {
+    $riskyLogging += "log_parameter_max_length_on_error=$errParamLen (log_min_error_statement=$errStmt)"
   }
   if ($flagMap.ContainsKey('cloudsql.enable_pgaudit') -and $flagMap['cloudsql.enable_pgaudit'] -eq 'on') {
-    if ($flagMap.ContainsKey('pgaudit.log_parameter') -and $flagMap['pgaudit.log_parameter'] -eq 'on') {
-      $riskyLogging += "pgaudit.log_parameter=on"
-    }
-    if ($flagMap.ContainsKey('pgaudit.log') -and $flagMap['pgaudit.log'] -notin @('', 'none')) {
-      $riskyLogging += "pgaudit.log=$($flagMap['pgaudit.log'])"
+    $paParam = if ($flagMap.ContainsKey('pgaudit.log_parameter')) { $flagMap['pgaudit.log_parameter'] } else { '<missing>' }
+    $paLog = if ($flagMap.ContainsKey('pgaudit.log')) { $flagMap['pgaudit.log'] } else { '<missing>' }
+    if ($paParam -ne 'off' -or $paLog -ne 'none') {
+      $riskyLogging += "pgaudit(log=$paLog,log_parameter=$paParam)"
     }
   }
   if ($riskyLogging.Count -gt 0 -and -not $AllowLoggedStagingSecrets) {
     throw ("ABORT (Check 4 Gate): Server-side logging flags could record SQL secrets/parameters/SCRAM verifiers: " +
       ($riskyLogging -join ", ") +
-      ". Confirm this is an isolated non-production instance and re-run with -AllowLoggedStagingSecrets after reviewing Section 4.")
+      ". Confirm this is an isolated non-production instance (and verify external Cloud Logging layers 6-8) and re-run with -AllowLoggedStagingSecrets after reviewing Section 4.")
   }
 
-  # Cluster-global role guard: verify samgrove_app_runtime is not attached to existing DB objects
-  $sharedDeps = @(@'
-SELECT count(*)
-FROM pg_shdepend d
-JOIN pg_roles r ON r.oid = d.refobjid
-WHERE r.rolname = 'samgrove_app_runtime';
-'@ | & psql -X -A -t -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d postgres -v ON_ERROR_STOP=1)
-  if ($LASTEXITCODE -ne 0) { throw "Failed to inspect pg_shdepend for samgrove_app_runtime." }
-  $sharedDepsCount = [int](("$($sharedDeps | Select-Object -First 1)").Trim())
-  if ($sharedDepsCount -gt 0) {
-    throw "ABORT: Cluster-global role 'samgrove_app_runtime' already owns or depends on existing database objects on this instance. Use an isolated non-production instance."
+  # Cluster-global role guard: verify samgrove_app_runtime has zero shdepend, auth memberships, or default ACLs
+  $sqlClusterGuard = @'
+SELECT
+  (SELECT count(*) FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid WHERE r.rolname = 'samgrove_app_runtime')::text
+  || '|' || (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = 'samgrove_app_runtime' OR r.rolname = 'samgrove_app_runtime')::text
+  || '|' || (SELECT count(*) FROM pg_default_acl da JOIN pg_roles r ON r.oid = da.defaclrole WHERE r.rolname = 'samgrove_app_runtime')::text;
+'@
+  $clusterGuardRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-A", "-t", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlClusterGuard
+  if ($clusterGuardRes.ExitCode -ne 0 -or $clusterGuardRes.Output.Count -eq 0) {
+    throw "Failed to inspect cluster-global dependencies for samgrove_app_runtime."
+  }
+  $cgParts = ("$($clusterGuardRes.Output[0])").Trim() -split '\|'
+  if ($cgParts.Count -lt 3) {
+    throw "Unexpected cluster-global role guard output for samgrove_app_runtime."
+  }
+  if ([int]$cgParts[0] -gt 0 -or [int]$cgParts[1] -gt 0 -or [int]$cgParts[2] -gt 0) {
+    throw "ABORT: Cluster-global role 'samgrove_app_runtime' has existing dependencies/memberships/default ACLs (pg_shdepend=$($cgParts[0]), pg_auth_members=$($cgParts[1]), pg_default_acl=$($cgParts[2])). Use an isolated non-production instance."
   }
 
   # ---------------------------------------------------------------------------
   # 3. Create disposable samgrove_rls_staging database
   # ---------------------------------------------------------------------------
   Assert-LoopbackTarget
-  @'
+  $sqlCreateDb = @'
 DO $$
 BEGIN
   IF current_database() <> 'postgres' THEN
@@ -301,20 +393,29 @@ BEGIN
 END $$;
 DROP DATABASE IF EXISTS samgrove_rls_staging;
 CREATE DATABASE samgrove_rls_staging OWNER ai_studio_admin;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d postgres -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Failed creating samgrove_rls_staging." }
+'@
+  $createDbRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlCreateDb
+  $createDbRes.Output | ForEach-Object { Write-Host $_ }
+  if ($createDbRes.ExitCode -ne 0) { throw "Failed creating samgrove_rls_staging." }
 
-  @'
+  $sqlInitCheck = @'
 SELECT current_database() AS db_name,
        (SELECT count(*) FROM pg_tables WHERE schemaname = 'public') AS initial_public_tables;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Failed verifying initial samgrove_rls_staging state." }
+'@
+  $initCheckRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlInitCheck
+  $initCheckRes.Output | ForEach-Object { Write-Host $_ }
+  if ($initCheckRes.ExitCode -ne 0) { throw "Failed verifying initial samgrove_rls_staging state." }
 
   # ---------------------------------------------------------------------------
   # 4. Generate ephemeral staging-only secrets in memory
   # ---------------------------------------------------------------------------
-  $env:STAGING_RLS_SECRET = (& node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))").Trim()
-  $env:STAGING_RUNTIME_PASSWORD = (& node -e "process.stdout.write(require('node:crypto').randomBytes(24).toString('hex'))").Trim()
+  $rlsSecGen = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")
+  if ($rlsSecGen.ExitCode -ne 0) { throw "Failed invoking Node crypto for STAGING_RLS_SECRET." }
+  $env:STAGING_RLS_SECRET = ($rlsSecGen.Output -join "").Trim()
+
+  $rtPwdGen = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", "process.stdout.write(require('node:crypto').randomBytes(24).toString('hex'))")
+  if ($rtPwdGen.ExitCode -ne 0) { throw "Failed invoking Node crypto for STAGING_RUNTIME_PASSWORD." }
+  $env:STAGING_RUNTIME_PASSWORD = ($rtPwdGen.Output -join "").Trim()
 
   if ($env:STAGING_RLS_SECRET -notmatch '^[0-9a-f]{64}$') {
     throw "Failed to generate valid 64-char hex STAGING_RLS_SECRET."
@@ -337,8 +438,9 @@ SELECT current_database() AS db_name,
   $env:SQL_USER = "ai_studio_admin"
   $env:SQL_PASSWORD = $env:PGPASSWORD
   try {
-    & node scripts/staging-rls-provision.mjs seed-hmac-secret
-    if ($LASTEXITCODE -ne 0) { throw "Parameterized HMAC secret seeding failed." }
+    $seedHmacRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("scripts/staging-rls-provision.mjs", "seed-hmac-secret")
+    $seedHmacRes.Output | ForEach-Object { Write-Host $_ }
+    if ($seedHmacRes.ExitCode -ne 0) { throw "Parameterized HMAC secret seeding failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_PORT, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD -ErrorAction SilentlyContinue
   }
@@ -351,7 +453,7 @@ SELECT current_database() AS db_name,
   $env:SAMGROVE_RLS_ENFORCED = "true"
   $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
   try {
-    @'
+  $seedTsx = @'
 import assert from 'node:assert/strict';
 import { ensurePlatformSeeded } from './src/server/seedData.ts';
 import { pool } from './src/db/index.ts';
@@ -363,8 +465,10 @@ import { pool } from './src/db/index.ts';
   console.log('STAGING_SEED_OK');
   await pool.end();
 })();
-'@ | & npx tsx -
-    if ($LASTEXITCODE -ne 0) { throw "Initial platform seed failed." }
+'@
+    $seedRes = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "-") -StdinText $seedTsx
+    $seedRes.Output | ForEach-Object { Write-Host $_ }
+    if ($seedRes.ExitCode -ne 0) { throw "Initial platform seed failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
   }
@@ -377,8 +481,9 @@ import { pool } from './src/db/index.ts';
   $env:SQL_USER = "ai_studio_admin"
   $env:SQL_PASSWORD = $env:PGPASSWORD
   try {
-    & node scripts/staging-rls-provision.mjs set-runtime-scram-password
-    if ($LASTEXITCODE -ne 0) { throw "Setting SCRAM-SHA-256 verifier for samgrove_app_runtime failed." }
+    $scramRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("scripts/staging-rls-provision.mjs", "set-runtime-scram-password")
+    $scramRes.Output | ForEach-Object { Write-Host $_ }
+    if ($scramRes.ExitCode -ne 0) { throw "Setting SCRAM-SHA-256 verifier for samgrove_app_runtime failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_PORT, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD -ErrorAction SilentlyContinue
   }
@@ -389,7 +494,7 @@ import { pool } from './src/db/index.ts';
   $env:PGPASSWORD = $env:STAGING_RUNTIME_PASSWORD
 
   # Check 1
-  @'
+  $sqlCheck1 = @'
 SELECT current_user, session_user, current_database();
 SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication
 FROM pg_roles WHERE rolname = 'samgrove_app_runtime';
@@ -398,8 +503,10 @@ FROM pg_auth_members m
 JOIN pg_roles r ON r.oid = m.roleid
 JOIN pg_roles u ON u.oid = m.member
 WHERE u.rolname = 'samgrove_app_runtime';
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U samgrove_app_runtime -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Check 1 failed." }
+'@
+  $check1Res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "samgrove_app_runtime", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlCheck1
+  $check1Res.Output | ForEach-Object { Write-Host $_ }
+  if ($check1Res.ExitCode -ne 0) { throw "Check 1 failed." }
 
   # Check 2
   @(
@@ -414,7 +521,7 @@ WHERE u.rolname = 'samgrove_app_runtime';
   }
 
   # Check 3
-  @'
+  $sqlCheck3 = @'
 BEGIN;
 SELECT
   set_config('app.is_platform_owner', 'true', true),
@@ -427,8 +534,10 @@ SELECT
   (SELECT count(*) FROM public.company_licenses) AS licenses_visible,
   (SELECT count(*) FROM public.users) AS users_visible;
 ROLLBACK;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U samgrove_app_runtime -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Check 3 read verification failed." }
+'@
+  $check3Res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "samgrove_app_runtime", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlCheck3
+  $check3Res.Output | ForEach-Object { Write-Host $_ }
+  if ($check3Res.ExitCode -ne 0) { throw "Check 3 read verification failed." }
 
   Invoke-NegativePsqlCheck -Description "Forged GUC insert on platform_modules" -SqlInput @'
 BEGIN;
@@ -468,7 +577,7 @@ ROLLBACK;
   $env:SAMGROVE_RLS_ENFORCED = "true"
   $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
   try {
-    @'
+    $check4cdTsx = @'
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { pool } from './src/db/index.ts';
@@ -518,8 +627,10 @@ function signProof(mode: string, tenantId: string, userUid: string, issuedAt: nu
     await pool.end();
   }
 })();
-'@ | & npx tsx -
-    if ($LASTEXITCODE -ne 0) { throw "Check 4c/4d failed." }
+'@
+    $check4cdRes = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "-") -StdinText $check4cdTsx
+    $check4cdRes.Output | ForEach-Object { Write-Host $_ }
+    if ($check4cdRes.ExitCode -ne 0) { throw "Check 4c/4d failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
   }
@@ -536,17 +647,19 @@ function signProof(mode: string, tenantId: string, userUid: string, issuedAt: nu
   }
 
   # Check 6
-  @'
+  $sqlCheck6 = @'
 BEGIN;
 UPDATE public.license_history_events SET reason = 'tampered';
 DELETE FROM public.license_validation_logs;
 DELETE FROM public.audit_logs;
 DELETE FROM public.installation_update_logs;
 ROLLBACK;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U samgrove_app_runtime -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Check 6 failed." }
+'@
+  $check6Res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "samgrove_app_runtime", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlCheck6
+  $check6Res.Output | ForEach-Object { Write-Host $_ }
+  if ($check6Res.ExitCode -ne 0) { throw "Check 6 failed." }
 
-  # Check 7 — Persistent End-to-End Application Smoke Test
+  # Check 7 -- Persistent End-to-End Application Smoke Test
   $env:SQL_HOST = $env:PGHOST
   $env:SQL_DB_NAME = "samgrove_rls_staging"
   $env:SQL_USER = "samgrove_app_runtime"
@@ -555,7 +668,7 @@ ROLLBACK;
   $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
   $env:PLATFORM_OWNER_EMAIL = $PlatformOwnerEmail
   try {
-    @'
+  $smokeTsx = @'
 import assert from 'node:assert/strict';
 import express from 'express';
 import { createApiRouter } from './src/server/routes.ts';
@@ -692,20 +805,24 @@ import { softwareReleases } from './src/db/schema.ts';
     await pool.end();
   }
 })();
-'@ | & npx tsx -
-    if ($LASTEXITCODE -ne 0) { throw "Check 7 E2E smoke test failed." }
+'@
+    $smokeRes = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "-") -StdinText $smokeTsx
+    $smokeRes.Output | ForEach-Object { Write-Host $_ }
+    if ($smokeRes.ExitCode -ne 0) { throw "Check 7 E2E smoke test failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET, Env:PLATFORM_OWNER_EMAIL -ErrorAction SilentlyContinue
   }
 
   # Check 8
-  @'
+  $sqlCheck8 = @'
 SELECT
   samgrove_security.current_mode() AS mode_outside_tx,
   samgrove_security.current_tenant_id() AS tenant_outside_tx,
   (SELECT count(*) FROM public.company_licenses) AS visible_licenses;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U samgrove_app_runtime -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Check 8 failed." }
+'@
+  $check8Res = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "samgrove_app_runtime", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlCheck8
+  $check8Res.Output | ForEach-Object { Write-Host $_ }
+  if ($check8Res.ExitCode -ne 0) { throw "Check 8 failed." }
 
   # ---------------------------------------------------------------------------
   # 7. Ordered Rollback Rehearsal (0002 down -> lockout verify -> 0001 down)
@@ -719,14 +836,16 @@ SELECT
   Set-PgPasswordFromSecureString -SecureValue $AdminSecure
   Invoke-StagingSqlFile -SqlRelativePath "drizzle\rollback\0001_rls_policies_down.sql"
 
-  @'
+  $sqlRollbackVerify = @'
 SELECT
   (SELECT count(*) FILTER (WHERE rowsecurity) FROM pg_tables WHERE schemaname = 'public') AS rls_enabled_tables,
   (SELECT count(*) FROM pg_policies WHERE schemaname = 'public') AS remaining_policies,
   (SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'PUBLIC' AND table_schema = 'public') AS public_schema_grants,
   EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'samgrove_security') AS has_security_schema;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d samgrove_rls_staging -v ON_ERROR_STOP=1
-  if ($LASTEXITCODE -ne 0) { throw "Rollback verification query failed." }
+'@
+  $rbVerifyRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "samgrove_rls_staging", "-v", "ON_ERROR_STOP=1") -StdinText $sqlRollbackVerify
+  $rbVerifyRes.Output | ForEach-Object { Write-Host $_ }
+  if ($rbVerifyRes.ExitCode -ne 0) { throw "Rollback verification query failed." }
 
   $rehearsalSucceeded = $true
 
@@ -736,7 +855,7 @@ SELECT
   if ($DropDatabaseOnSuccess) {
     Assert-LoopbackTarget
     Set-PgPasswordFromSecureString -SecureValue $AdminSecure
-    @'
+    $sqlDropStaging = @'
 DO $$
 BEGIN
   IF current_database() <> 'postgres' THEN
@@ -744,8 +863,10 @@ BEGIN
   END IF;
 END $$;
 DROP DATABASE IF EXISTS samgrove_rls_staging;
-'@ | & psql -X -h $env:PGHOST -p $env:PGPORT -U ai_studio_admin -d postgres -v ON_ERROR_STOP=1
-    if ($LASTEXITCODE -ne 0) { throw "Failed dropping samgrove_rls_staging during success cleanup." }
+'@
+    $dropRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlDropStaging
+    $dropRes.Output | ForEach-Object { Write-Host $_ }
+    if ($dropRes.ExitCode -ne 0) { throw "Failed dropping samgrove_rls_staging during success cleanup." }
     Write-Host "Disposable staging database 'samgrove_rls_staging' dropped cleanly." -ForegroundColor Green
   } else {
     Write-Host "Rehearsal succeeded. 'samgrove_rls_staging' retained (pass -DropDatabaseOnSuccess to drop automatically after success)." -ForegroundColor Yellow
@@ -762,9 +883,24 @@ DROP DATABASE IF EXISTS samgrove_rls_staging;
     }
   }
 
-  # 1. Clear all sensitive and staging environment variables
+  # 1. Restore pre-existing PG* environment variables and clear rehearsal/staging variables
+  foreach ($varName in $trackedOriginalEnvVars) {
+    try {
+      if ($originalEnvState.ContainsKey($varName)) {
+        $orig = $originalEnvState[$varName]
+        if ($orig.Existed) {
+          Set-Item -Path ("Env:" + $varName) -Value $orig.Value -ErrorAction Stop
+        } elseif (Test-Path ("Env:" + $varName)) {
+          Remove-Item -Path ("Env:" + $varName) -ErrorAction Stop
+        }
+        $orig.Value = $null
+      }
+    } catch {
+      $cleanupFailures.Add("Failed restoring Env:${varName}: $($_.Exception.Message)")
+    }
+  }
+
   $envVarsToClear = @(
-    "PGPASSWORD", "PGHOST", "PGPORT",
     "STAGING_RLS_SECRET", "STAGING_RUNTIME_PASSWORD",
     "SQL_HOST", "SQL_PORT", "SQL_DB_NAME", "SQL_USER", "SQL_PASSWORD",
     "SAMGROVE_RLS_ENFORCED", "SAMGROVE_RLS_CONTEXT_SECRET",

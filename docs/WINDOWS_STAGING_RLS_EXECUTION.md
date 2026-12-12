@@ -10,17 +10,40 @@
 
 ---
 
-## 0. Read-Only Preflight & Execution Options
+## 0. Lifecycle Stages, Prerequisites & Execution Order
 
-### 0.1 Mandatory Read-Only Preflight First (`scripts\Test-StagingRlsPreflight.ps1`)
+Do not collapse these stages together:
 
-Before running the preflight script or considering any staging rehearsal, first run a **read-only Windows PowerShell 5.1 AST parser validation** (does not execute the script, open connections, or touch files/env):
+| Stage | Purpose | Modifies DB / Cloud? | Entry Point |
+| :--- | :--- | :--- | :--- |
+| **1. Offline Readiness & Parser Gate** | Verify Windows PowerShell 5.1 runtime, required files, pure 7-bit ASCII/no-BOM, PS 5.1 AST parse on all `.ps1` scripts, isolated synthetic tests against actual preflight AST functions, live `SAMGROVE_RLS_ENFORCED` unset guard, and offline Node/TS checks. | **No** (100% offline; zero PG/GCP calls) | `scripts\Verify-StagingRlsReadiness.ps1` |
+| **2. Read-Only Operator Preflight** | Inspect workstation tools, clean Git tree, shell env & `.env*` files (names/reasons only), non-prod Cloud SQL instance metadata, backups, 8-layer observability gate, `ai_studio_admin` flags, and cluster-global `samgrove_app_runtime` safety (`-d postgres` `SELECT`-only). | **Read-only** (`-d postgres` + `gcloud describe/sinks`) | `scripts\Test-StagingRlsPreflight.ps1` |
+| **3. Operator Authorization & Manual Sign-Off** | Review every `[MANUAL CONFIRMATION]` item (especially Layers 6–8 folder/org sinks, Logging IAM, retention, and cluster-global role isolation) and obtain explicit operator approval before staging rehearsal. | **Human Gate** | Explicit approval required |
+| **4. Staging Provisioning, Migration & Validation** | Launch loopback proxy, create disposable `samgrove_rls_staging`, apply `0000` -> `0001` -> `$1` HMAC -> seed -> `0002` -> SCRAM-SHA-256, run Checks 1–8 as `samgrove_app_runtime` + E2E smoke test. | **Staging DB only** (`samgrove_rls_staging`) | `scripts\Invoke-StagingRlsRehearsal.ps1` |
+| **5. Ordered Rollback & Cleanup** | Execute `0002_down` -> verify `samgrove_app_runtime` lockout -> execute `0001_down` -> drop `samgrove_rls_staging` only on success (`-DropDatabaseOnSuccess`), while restoring `PG*` env vars and stopping tracked proxy PID in `finally`. | **Staging DB only** | Inside `Invoke-StagingRlsRehearsal.ps1` |
+| **6. Production Cutover** | Separate future change window (Section 9): backup, Secret Manager provisioning, `0001`/`0002`, staged Cloud Run revision with `SQL_USER=samgrove_app_runtime` and `SAMGROVE_RLS_ENFORCED=true`. | **Out of staging scope** | Separate change window |
+
+### 0.1 Prerequisites (Windows Workstation & GCP / PostgreSQL Access)
+
+Before starting Stage 1 or Stage 2, confirm:
+- **OS & Shell:** Windows 10/11 running **Windows PowerShell 5.1** (`powershell.exe`, `PSEdition = Desktop`).
+- **Local Binaries on `PATH`:** `node` (v20+), `npm`, `npx`, `psql` (PostgreSQL client tools), `gcloud`, `git`, and `cloud-sql-proxy.exe` (on `PATH` or repository root).
+- **Dependencies Installed:** Run `npm ci` cleanly and confirm `git status --short` is clean (zero uncommitted `.env*` or temp artifacts).
+- **GCP & Database Authority (Stages 2 & 4 only):** Active `gcloud auth application-default login` with read access (`cloudsql.instances.get`, `logging.sinks.list`) on the non-production project, plus `ai_studio_admin` credentials (`rolcreatedb = true`, `rolcreaterole = true`) on an **isolated non-production** Cloud SQL instance.
+
+### 0.2 Step 1 — Run Single-Command Offline Windows Readiness Verification (`scripts\Verify-StagingRlsReadiness.ps1`)
+
+Run this **first** on Windows PowerShell 5.1. It exits nonzero on any failure, makes zero database/cloud connections, reads no real `.env*` secrets, and leaves user environment variables and files unchanged:
 
 ```powershell
-powershell.exe -NoProfile -Command "$errs=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\scripts\Test-StagingRlsPreflight.ps1').Path,[ref]$null,[ref]$errs); if($errs -and $errs.Count -gt 0){ $errs | ForEach-Object { Write-Error ($_.Extent.StartLineNumber.ToString() + ': ' + $_.Message) }; exit 1 } else { Write-Host 'PS51_AST_PARSE_OK' }"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Verify-StagingRlsReadiness.ps1
 ```
 
-Then (once authorized to run read-only preflight) execute `scripts\Test-StagingRlsPreflight.ps1` in Windows PowerShell 5.1 (`powershell.exe`). It checks local tools, npm dependencies, clean Git state, sensitive env/`.env*` entries (without printing values), Cloud SQL non-production metadata, backups, the 8-layer PostgreSQL/Cloud Logging observability gate, cluster-global `samgrove_app_runtime` role safety (`pg_roles`, `pg_auth_members`, `pg_shdepend`, `pg_default_acl`), and `ai_studio_admin` role flags, while capturing and restoring pre-existing `PGHOST`/`PGPORT`/`PGPASSWORD`:
+This single command verifies Windows PowerShell 5.1 runtime, repo file completeness, pure 7-bit ASCII/BOM-free encoding, AST parsing on all `.ps1` scripts, isolated synthetic tests executed directly against the `Test-StagingRlsEnvEntries` and `Test-StagingRlsDotEnvLines` AST functions from `Test-StagingRlsPreflight.ps1`, live `SAMGROVE_RLS_ENFORCED` unset/disabled safety, `node --check`, offline unit tests, and `tsc --noEmit`.
+
+### 0.3 Step 2 — Mandatory Read-Only Preflight (`scripts\Test-StagingRlsPreflight.ps1`)
+
+Only after `Verify-StagingRlsReadiness.ps1` outputs `READINESS_VERIFICATION_PASS` (exit code `0`) and operator preflight is authorized, execute `scripts\Test-StagingRlsPreflight.ps1` in Windows PowerShell 5.1 (`powershell.exe`). It checks local tools, npm dependencies, clean Git state, sensitive env/`.env*` entries (without printing values), Cloud SQL non-production metadata, backups, the 8-layer PostgreSQL/Cloud Logging observability gate, cluster-global `samgrove_app_runtime` role safety (`pg_roles`, `pg_auth_members`, `pg_shdepend`, `pg_default_acl`), and `ai_studio_admin` role flags, while capturing and restoring pre-existing `PGHOST`/`PGPORT`/`PGPASSWORD`:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-StagingRlsPreflight.ps1 `
@@ -30,11 +53,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-StagingRl
   -KnownProdInstanceName "<KNOWN_PROD_INSTANCE_NAME>"
 ```
 
-*(Preflight is read-only against `-d postgres`, never weakens Check 4 into an automatic pass, notes that `pg_shdepend = 0` alone does not prove cluster-global role safety, and does not authorize migrations or staging rehearsal automatically.)*
+*(Preflight is strictly read-only against `-d postgres`, exits `2` when manual Check 4 Layers 6–8 and cluster-global role isolation require confirmation, fails closed on any blocker or cleanup error, and never authorizes migrations automatically.)*
 
-### 0.2 Rehearsal Execution Options (Scripted vs. Inline Outer `try / finally`)
+### 0.4 Stop Conditions & Staging Rehearsal Execution (`scripts\Invoke-StagingRlsRehearsal.ps1`)
 
-Once preflight returns no unresolved blockers and explicit staging authorization is granted, execute the rehearsal in either of two ways:
+**Mandatory Stop Conditions (abort immediately if any hold):**
+- `Verify-StagingRlsReadiness.ps1` exits nonzero, or `Test-StagingRlsPreflight.ps1` reports any `[BLOCKED]` finding or fails cleanup.
+- Target project/instance names match production, match `-KnownProdInstanceName`, carry `env=prod`/`production` labels, or `connectionName` mismatches.
+- Any unresolved Check 4 logging/sink/IAM/retention risk or cluster-global dependency (`pg_shdepend`, `pg_auth_members`, `pg_default_acl`) exists without explicit isolated non-prod sign-off.
+- Local loopback port `5432` (or custom `-Port`) is already listening, `git status --short` is dirty, or pre-existing `.env*`/shell credentials remain uncleared.
+
+Once preflight has zero blockers, all manual confirmations (especially Check 4 Layers 6–8 and cluster isolation) are signed off, and staging rehearsal authorization is granted, execute the rehearsal in either of two ways:
 
 1. **Recommended — Validated Single-Boundary Script (`scripts\Invoke-StagingRlsRehearsal.ps1`):**
    ```powershell
@@ -42,9 +71,11 @@ Once preflight returns no unresolved blockers and explicit staging authorization
      -InstanceConnectionName "<NONPROD_PROJECT_ID>:<REGION>:<NONPROD_INSTANCE>" `
      -DropDatabaseOnSuccess
    ```
-   *(If server logging flags such as `log_statement`, `log_parameter_max_length_on_error`, or `pgaudit.*` are active, the script aborts at the Check 4 gate unless you verify the target is an isolated non-production instance and intentionally pass `-AllowLoggedStagingSecrets`.)*
+   *(If server logging flags such as `log_statement`, `log_parameter_max_length_on_error`, or `pgaudit.*` are active or missing, the script aborts at the Check 4 gate unless you verify the target is an isolated non-production instance, confirm external Cloud Logging layers 6–8, and intentionally pass `-AllowLoggedStagingSecrets`.)*
 
 2. **Interactive Copy-Paste Mode:** Follow Sections 1–8 inside the **single outer `try { ... } finally { ... }`** harness defined in Section 2 and closed in Section 8, using `scripts\staging-rls-provision.mjs` for parameterized HMAC seeding and client-side SCRAM-SHA-256 verifier assignment.
+
+> **Rollback Order Rule:** Always drain runtime traffic / lock out `samgrove_app_runtime` via `drizzle\rollback\0002_least_privilege_runtime_role_down.sql` **BEFORE** executing `drizzle\rollback\0001_rls_policies_down.sql` so `samgrove_app_runtime` can never query unprotected tables while RLS is disabled.
 
 ---
 
@@ -1062,4 +1093,5 @@ git status --short
 | **HMAC & Runtime Secrets** | Ephemeral hex values generated in PowerShell memory via Node `crypto`, destroyed in outer `finally`, never reused. | Provisioned in **Google Secret Manager** (`SAMGROVE_RLS_CONTEXT_SECRET`, `samgrove_app_runtime` password) with strict IAM least privilege and rotation. |
 | **Authentication in Tests** | Mock `verifyIdToken` inside the local `Check 7` Express smoke harness only. | Real Firebase Admin `verifyIdToken` with `email_verified === true` and `PLATFORM_OWNER_EMAIL` configured. |
 | **Runtime Enforcement Flag** | Scoped strictly to Check 4 / Check 7 PowerShell blocks, immediately cleared in `finally`. | Set `SQL_USER=samgrove_app_runtime` + `SAMGROVE_RLS_ENFORCED=true` via staged Cloud Run revision **only after** `0001`–`0002` + secret seeding complete. |
-| **Rollback Scope** | Rehearse `0002` down -> lockout verify -> `0001` down -> `DROP DATABASE samgrove_rls_staging` (only on success or manual post-diagnostic cleanup). | Drain/switch Cloud Run `SQL_USER` -> `0002` down -> verify lockout -> `0001` down (never drop DB). |
+| **Rollback Scope** | Rehearsal always runs `0002_down` -> lockout verification -> `0001_down` inside `samgrove_rls_staging`, and drops `samgrove_rls_staging` only on success. | **NEVER** drops the production database; drains Cloud Run traffic first, runs `0002_down` -> lockout verify -> `0001_down`, and deploys a revision with `SAMGROVE_RLS_ENFORCED` unset. |
+| **Staging-to-Cutover Separation** | Rehearsal uses ephemeral staging secrets, mock `verifyIdToken` in Check 7 only, and never alters live dev/prod databases or Cloud Run revisions. | **Verified Scope vs. Untested Gates:** Offline TypeScript/Node tests pass in build environment; native Windows PowerShell 5.1 (`Verify-StagingRlsReadiness.ps1`), read-only GCP/PG preflight (`Test-StagingRlsPreflight.ps1`), and live staging rehearsal (`Invoke-StagingRlsRehearsal.ps1`) require execution on the operator's authorized Windows workstation. |

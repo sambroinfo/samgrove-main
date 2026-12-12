@@ -6,7 +6,7 @@
   Performs read-only workstation, GCP Cloud SQL, and PostgreSQL (-d postgres)
   verification checks BEFORE any operator rehearsal or migration is considered:
     1-3. Target non-production Cloud SQL designation & connection identity match.
-    4-5. Seven-layer PostgreSQL & Cloud SQL observability / secret-logging gate.
+    4-5. Eight-layer PostgreSQL & Cloud SQL observability / secret-logging gate.
     6-7. Cluster-level samgrove_app_runtime existence & pg_shdepend dependency check.
     8.   ai_studio_admin role privilege flags (rolcreatedb, rolcreaterole, rolsuper, rolbypassrls).
     9.   Target backup / PITR / disposability metadata verification.
@@ -119,6 +119,223 @@ function Invoke-NativeSafe {
   }
 }
 
+function Test-StagingRlsEnvEntries {
+  param(
+    [Parameter()][object[]]$EnvEntries = @()
+  )
+  $foundBlockers = New-Object System.Collections.Generic.List[string]
+  $foundManuals = New-Object System.Collections.Generic.List[string]
+
+  foreach ($entry in @($EnvEntries)) {
+    if ($null -eq $entry) { continue }
+
+    $name = $null
+    $rawEntryVal = $null
+    if ($entry -is [System.Collections.IDictionary]) {
+      if ($entry.Contains("Name")) { $name = [string]$entry["Name"] }
+      if ($entry.Contains("Value")) { $rawEntryVal = $entry["Value"] }
+    } else {
+      $nameProp = $entry.PSObject.Properties["Name"]
+      if ($null -eq $nameProp) { continue }
+      $name = [string]$nameProp.Value
+      $valProp = $entry.PSObject.Properties["Value"]
+      if ($null -ne $valProp) { $rawEntryVal = $valProp.Value }
+    }
+
+    if ([string]::IsNullOrEmpty($name)) { continue }
+    $isNullVal = ($null -eq $rawEntryVal)
+    $val = if ($isNullVal) { "" } else { [string]$rawEntryVal }
+    $hasVal = (-not $isNullVal) -and (-not [string]::IsNullOrWhiteSpace($val))
+
+    if ($name -ieq "SAMGROVE_RLS_ENFORCED") {
+      if ([string]::IsNullOrEmpty($val)) {
+        continue
+      }
+      if ([string]::IsNullOrWhiteSpace($val)) {
+        $foundBlockers.Add("ENV[$name]: SAMGROVE_RLS_ENFORCED contains a whitespace-only value (fail closed).")
+        continue
+      }
+      $envNorm = $val.Trim().ToLowerInvariant()
+      if ($envNorm -in @("true", "1", "yes")) {
+        $foundBlockers.Add("ENV[$name]: SAMGROVE_RLS_ENFORCED is enabled; must remain unset/disabled during preflight.")
+      } elseif ($envNorm -notin @("false", "0", "no", "off")) {
+        $foundBlockers.Add("ENV[$name]: SAMGROVE_RLS_ENFORCED has unrecognized or ambiguous value (fail closed).")
+      }
+      continue
+    }
+
+    if ($name -ilike "SAMGROVE_RLS_*") {
+      if ($hasVal) {
+        $foundBlockers.Add("ENV[$name]: Pre-existing RLS secret/parameter detected in shell environment; clear before preflight.")
+      }
+      continue
+    }
+
+    if ($name -ilike "STAGING_*") {
+      if ($name -imatch '(SECRET|PASSWORD|TOKEN|KEY|CREDENTIAL)' -and $hasVal) {
+        $foundBlockers.Add("ENV[$name]: Pre-existing staging secret/credential detected in shell environment; clear before preflight.")
+      } elseif ($hasVal) {
+        $foundManuals.Add("ENV[$name]: Non-empty STAGING_* configuration present; verify it is non-sensitive and intended.")
+      }
+      continue
+    }
+
+    if ($name -ilike "SQL_*") {
+      if ($name -imatch '(PASSWORD|SECRET|KEY|TOKEN|URI|URL)' -and $hasVal) {
+        $foundBlockers.Add("ENV[$name]: Pre-existing database credential variable set in shell environment; clear dev/prod SQL credentials before preflight.")
+      } elseif ($name -ieq "SQL_HOST" -and $hasVal -and ($val.Trim() -notin @("127.0.0.1", "localhost"))) {
+        $foundBlockers.Add("ENV[$name]: Non-loopback SQL_HOST pre-set in shell environment.")
+      } elseif ($name -ieq "SQL_DB_NAME" -and $hasVal -and ($val.Trim() -ne "samgrove_rls_staging")) {
+        $foundBlockers.Add("ENV[$name]: SQL_DB_NAME pre-set to a database other than samgrove_rls_staging.")
+      } elseif ($hasVal) {
+        $foundManuals.Add("ENV[$name]: SQL_* configuration variable present; confirm non-production target.")
+      }
+      continue
+    }
+
+    if ($name -ieq "PGPASSWORD") {
+      if ($hasVal) {
+        $foundBlockers.Add("ENV[PGPASSWORD]: Pre-existing PGPASSWORD detected in shell environment (will be preserved/restored by preflight, but lingering dev/prod credentials must be cleared before execution).")
+      }
+      continue
+    }
+
+    if ($name -ieq "PLATFORM_OWNER_EMAIL") {
+      if ($hasVal) {
+        $foundManuals.Add("ENV[PLATFORM_OWNER_EMAIL]: Platform owner email config variable is set (non-secret); verify it matches the intended test identity.")
+      }
+      continue
+    }
+
+    if ($name -in @("SAMGROVE_LICENSE_PRIVATE_KEY", "FIREBASE_PRIVATE_KEY", "DATABASE_URL") -and $hasVal) {
+      $foundBlockers.Add("ENV[$name]: Production/private signing or DB connection variable detected in shell environment.")
+      continue
+    }
+
+    if ($name -in @("PGPASSFILE", "PGSERVICE", "PGOPTIONS", "PGSYSCONFDIR") -and $hasVal) {
+      $foundManuals.Add("ENV[$name]: PostgreSQL client override variable is set in environment; confirm it does not redirect auth or session options.")
+    }
+  }
+
+  return [pscustomobject]@{
+    Blockers     = @($foundBlockers.ToArray())
+    ManualChecks = @($foundManuals.ToArray())
+  }
+}
+
+function Test-StagingRlsDotEnvLines {
+  param(
+    [Parameter(Mandatory = $true)][string]$FileName,
+    [Parameter()][object[]]$Lines = @()
+  )
+  $foundBlockers = New-Object System.Collections.Generic.List[string]
+  $foundManuals = New-Object System.Collections.Generic.List[string]
+
+  $lineNo = 0
+  foreach ($rawLine in @($Lines)) {
+    $lineNo++
+    $trimmed = if ($null -eq $rawLine) { "" } else { "$rawLine".Trim() }
+    if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) { continue }
+
+    if ($trimmed -match '-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----') {
+      $foundBlockers.Add("FILE[${FileName}:$lineNo]: Private key block detected inside .env file (prohibited).")
+      continue
+    }
+
+    if ($trimmed -notmatch '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+      $foundManuals.Add("FILE[${FileName}:$lineNo]: Non-standard line format could not be parsed as KEY=VALUE; inspect manually without exposing secrets.")
+      continue
+    }
+
+    $k = $Matches[1]
+    $vRaw = $Matches[2].Trim()
+    $vMalformed = $false
+    $vClean = ""
+
+    if ($vRaw.StartsWith('"')) {
+      $escaped = $false
+      $closeIdx = -1
+      for ($idx = 1; $idx -lt $vRaw.Length; $idx++) {
+        $ch = $vRaw[$idx]
+        if ($escaped) {
+          $escaped = $false
+          continue
+        }
+        if ($ch -eq '\') {
+          $escaped = $true
+          continue
+        }
+        if ($ch -eq '"') {
+          $closeIdx = $idx
+          break
+        }
+      }
+      if ($closeIdx -lt 0 -or $escaped) {
+        $vMalformed = $true
+        $vClean = $vRaw.Substring(1).Trim()
+      } else {
+        $vClean = $vRaw.Substring(1, $closeIdx - 1).Trim()
+        $trailing = $vRaw.Substring($closeIdx + 1).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($trailing) -and -not $trailing.StartsWith("#")) {
+          $vMalformed = $true
+        }
+      }
+    } elseif ($vRaw.StartsWith("'")) {
+      $closeIdx = if ($vRaw.Length -ge 2) { $vRaw.IndexOf("'", 1) } else { -1 }
+      if ($closeIdx -lt 0) {
+        $vMalformed = $true
+        $vClean = $vRaw.Substring(1).Trim()
+      } else {
+        $vClean = $vRaw.Substring(1, $closeIdx - 1).Trim()
+        $trailing = $vRaw.Substring($closeIdx + 1).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($trailing) -and -not $trailing.StartsWith("#")) {
+          $vMalformed = $true
+        }
+      }
+    } else {
+      if ($vRaw.StartsWith("#")) {
+        $vClean = ""
+      } elseif ($vRaw -match '^(.*?)\s+#.*$') {
+        $vClean = $Matches[1].Trim()
+      } else {
+        $vClean = $vRaw
+      }
+    }
+
+    $vHasVal = -not [string]::IsNullOrWhiteSpace($vClean)
+
+    if ($k -ieq "SAMGROVE_RLS_ENFORCED") {
+      $vNorm = $vClean.ToLowerInvariant()
+      if ($vMalformed) {
+        $foundBlockers.Add("FILE[${FileName}:$lineNo]: SAMGROVE_RLS_ENFORCED has malformed quoting/trailing syntax (fail closed).")
+      } elseif ($vNorm -in @("true", "1", "yes")) {
+        $foundBlockers.Add("FILE[${FileName}:$lineNo]: SAMGROVE_RLS_ENFORCED is enabled in file.")
+      } elseif ($vNorm -notin @("", "false", "0", "no", "off")) {
+        $foundBlockers.Add("FILE[${FileName}:$lineNo]: SAMGROVE_RLS_ENFORCED has unrecognized or ambiguous value (fail closed).")
+      }
+    } elseif ($k -in @("SAMGROVE_RLS_CONTEXT_SECRET", "SAMGROVE_LICENSE_PRIVATE_KEY", "FIREBASE_PRIVATE_KEY", "STAGING_RLS_SECRET", "STAGING_RUNTIME_PASSWORD") -and ($vHasVal -or $vMalformed)) {
+      $foundBlockers.Add("FILE[${FileName}:$lineNo]: Prohibited secret/signing key variable '$k' is populated on disk.")
+    } elseif (($k -in @("SQL_PASSWORD", "SQL_ADMIN_PASSWORD", "PGPASSWORD", "DATABASE_URL") -or ($k -imatch '^SQL_.*(PASSWORD|SECRET|KEY|TOKEN|URI|URL)$')) -and ($vHasVal -or $vMalformed)) {
+      $foundBlockers.Add("FILE[${FileName}:$lineNo]: Database credential variable '$k' is populated on disk.")
+    } elseif (($k -ilike "SAMGROVE_RLS_*" -or $k -ilike "STAGING_*") -and $k -imatch '(SECRET|PASSWORD|TOKEN|KEY)' -and ($vHasVal -or $vMalformed)) {
+      $foundBlockers.Add("FILE[${FileName}:$lineNo]: Sensitive variable '$k' is populated on disk.")
+    } elseif ($k -in @("SQL_HOST", "SQL_DB_NAME", "SQL_USER", "SQL_ADMIN_USER") -and ($vHasVal -or $vMalformed)) {
+      if ($vMalformed) {
+        $foundManuals.Add("FILE[${FileName}:$lineNo]: '$k' has malformed quoting/trailing syntax; inspect manually without exposing secrets.")
+      } elseif ($k -ieq "SQL_DB_NAME" -and $vClean -ne "samgrove_rls_staging") {
+        $foundManuals.Add("FILE[${FileName}:$lineNo]: '$k' is set to a non-staging database name; verify it is not used during staging rehearsal.")
+      } else {
+        $foundManuals.Add("FILE[${FileName}:$lineNo]: '$k' is defined in file; confirm rehearsal overrides or skips it cleanly.")
+      }
+    }
+  }
+
+  return [pscustomobject]@{
+    Blockers     = @($foundBlockers.ToArray())
+    ManualChecks = @($foundManuals.ToArray())
+  }
+}
+
 # =============================================================================
 # Capture Original Environment Variable State (Never Print Original Values)
 # =============================================================================
@@ -220,70 +437,9 @@ try {
   Write-Host "`n=== Check 10: Sensitive Environment & .env* Inspection (Names & Reasons Only) ===" -ForegroundColor Cyan
 
   $allEnv = @(Get-ChildItem Env: -ErrorAction Stop)
-  foreach ($entry in $allEnv) {
-    $name = $entry.Name
-    $val = "$($entry.Value)"
-    $hasVal = -not [string]::IsNullOrWhiteSpace($val)
-
-    if ($name -eq "SAMGROVE_RLS_ENFORCED") {
-      if ($val.Trim().ToLowerInvariant() -eq "true") {
-        $blockers.Add("ENV[$name]: SAMGROVE_RLS_ENFORCED is enabled ('true'); must remain unset/disabled during preflight.")
-      }
-      continue
-    }
-
-    if ($name -like "SAMGROVE_RLS_*") {
-      if ($hasVal) {
-        $blockers.Add("ENV[$name]: Pre-existing RLS secret/parameter detected in shell environment; clear before preflight.")
-      }
-      continue
-    }
-
-    if ($name -like "STAGING_*") {
-      if ($name -match '(SECRET|PASSWORD|TOKEN|KEY|CREDENTIAL)' -and $hasVal) {
-        $blockers.Add("ENV[$name]: Pre-existing staging secret/credential detected in shell environment; clear before preflight.")
-      } elseif ($hasVal) {
-        $manualChecks.Add("ENV[$name]: Non-empty STAGING_* configuration present; verify it is non-sensitive and intended.")
-      }
-      continue
-    }
-
-    if ($name -like "SQL_*") {
-      if ($name -match '(PASSWORD|SECRET|KEY|TOKEN|URI|URL)' -and $hasVal) {
-        $blockers.Add("ENV[$name]: Pre-existing database credential variable set in shell environment; clear dev/prod SQL credentials before preflight.")
-      } elseif ($name -eq "SQL_HOST" -and $hasVal -and ($val.Trim() -notin @("127.0.0.1", "localhost"))) {
-        $blockers.Add("ENV[$name]: Non-loopback SQL_HOST pre-set in shell environment.")
-      } elseif ($name -eq "SQL_DB_NAME" -and $hasVal -and ($val.Trim() -ne "samgrove_rls_staging")) {
-        $blockers.Add("ENV[$name]: SQL_DB_NAME pre-set to a database other than samgrove_rls_staging.")
-      } elseif ($hasVal) {
-        $manualChecks.Add("ENV[$name]: SQL_* configuration variable present; confirm non-production target.")
-      }
-      continue
-    }
-
-    if ($name -eq "PGPASSWORD") {
-      if ($hasVal) {
-        $blockers.Add("ENV[PGPASSWORD]: Pre-existing PGPASSWORD detected in shell environment (will be preserved/restored by preflight, but lingering dev/prod credentials must be cleared before execution).")
-      }
-      continue
-    }
-
-    if ($name -eq "PLATFORM_OWNER_EMAIL") {
-      if ($hasVal) {
-        $manualChecks.Add("ENV[PLATFORM_OWNER_EMAIL]: Platform owner email config variable is set (non-secret); verify it matches the intended test identity.")
-      }
-      continue
-    }
-
-    if ($name -in @("SAMGROVE_LICENSE_PRIVATE_KEY", "FIREBASE_PRIVATE_KEY", "DATABASE_URL") -and $hasVal) {
-      $blockers.Add("ENV[$name]: Production/private signing or DB connection variable detected in shell environment.")
-      continue
-    }
-
-    if ($name -in @("PGPASSFILE", "PGSERVICE", "PGOPTIONS", "PGSYSCONFDIR") -and $hasVal) {
-      $manualChecks.Add("ENV[$name]: PostgreSQL client override variable is set in environment; confirm it does not redirect auth or session options.")
-    }
-  }
+  $envResult = Test-StagingRlsEnvEntries -EnvEntries $allEnv
+  foreach ($b in $envResult.Blockers) { $blockers.Add($b) }
+  foreach ($m in $envResult.ManualChecks) { $manualChecks.Add($m) }
 
   $envFiles = @(Get-ChildItem -Path "." -Filter ".env*" -File -Force -ErrorAction Stop | Where-Object { $_.Name -ne ".env.example" })
   foreach ($ef in $envFiles) {
@@ -297,47 +453,9 @@ try {
     }
     if (-not $fileReadable) { continue }
 
-    $lineNo = 0
-    foreach ($rawLine in $lines) {
-      $lineNo++
-      $trimmed = "$rawLine".Trim()
-      if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) { continue }
-
-      if ($trimmed -match '-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----') {
-        $blockers.Add("FILE[$($ef.Name):$lineNo]: Private key block detected inside .env file (prohibited).")
-        continue
-      }
-
-      if ($trimmed -notmatch '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
-        $manualChecks.Add("FILE[$($ef.Name):$lineNo]: Non-standard line format could not be parsed as KEY=VALUE; inspect manually without exposing secrets.")
-        continue
-      }
-
-      $k = $Matches[1]
-      $vRaw = $Matches[2].Trim()
-      if (($vRaw.StartsWith('"') -and $vRaw.EndsWith('"') -and $vRaw.Length -ge 2) -or ($vRaw.StartsWith("'") -and $vRaw.EndsWith("'") -and $vRaw.Length -ge 2)) {
-        $vClean = $vRaw.Substring(1, $vRaw.Length - 2).Trim()
-      } else {
-        $vClean = $vRaw
-      }
-      $vHasVal = -not [string]::IsNullOrWhiteSpace($vClean)
-
-      if ($k -eq "SAMGROVE_RLS_ENFORCED" -and $vClean.ToLowerInvariant() -in @("true", "1", "yes")) {
-        $blockers.Add("FILE[$($ef.Name):$lineNo]: SAMGROVE_RLS_ENFORCED is enabled in file.")
-      } elseif ($k -in @("SAMGROVE_RLS_CONTEXT_SECRET", "SAMGROVE_LICENSE_PRIVATE_KEY", "FIREBASE_PRIVATE_KEY", "STAGING_RLS_SECRET", "STAGING_RUNTIME_PASSWORD") -and $vHasVal) {
-        $blockers.Add("FILE[$($ef.Name):$lineNo]: Prohibited secret/signing key variable '$k' is populated on disk.")
-      } elseif ($k -in @("SQL_PASSWORD", "SQL_ADMIN_PASSWORD", "PGPASSWORD", "DATABASE_URL") -and $vHasVal) {
-        $blockers.Add("FILE[$($ef.Name):$lineNo]: Database credential variable '$k' is populated on disk.")
-      } elseif (($k -like "SAMGROVE_RLS_*" -or $k -like "STAGING_*") -and $k -match '(SECRET|PASSWORD|TOKEN|KEY)' -and $vHasVal) {
-        $blockers.Add("FILE[$($ef.Name):$lineNo]: Sensitive variable '$k' is populated on disk.")
-      } elseif ($k -in @("SQL_HOST", "SQL_DB_NAME", "SQL_USER", "SQL_ADMIN_USER") -and $vHasVal) {
-        if ($k -eq "SQL_DB_NAME" -and $vClean -ne "samgrove_rls_staging") {
-          $manualChecks.Add("FILE[$($ef.Name):$lineNo]: '$k' is set to a non-staging database name; verify it is not used during staging rehearsal.")
-        } else {
-          $manualChecks.Add("FILE[$($ef.Name):$lineNo]: '$k' is defined in file; confirm rehearsal overrides or skips it cleanly.")
-        }
-      }
-    }
+    $fileResult = Test-StagingRlsDotEnvLines -FileName $ef.Name -Lines $lines
+    foreach ($b in $fileResult.Blockers) { $blockers.Add($b) }
+    foreach ($m in $fileResult.ManualChecks) { $manualChecks.Add($m) }
   }
 
   if ($blockers.Count -gt 0) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 
@@ -225,8 +226,16 @@ async function setRuntimeScramPassword() {
   }
 }
 
+function isCliEntrypoint(metaUrl, argvPath) {
+  if (!argvPath) return false;
+  const targetUrl = pathToFileURL(path.resolve(argvPath)).href;
+  return process.platform === 'win32'
+    ? metaUrl.toLowerCase() === targetUrl.toLowerCase()
+    : metaUrl === targetUrl;
+}
+
 const command = process.argv[2];
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url, process.argv[1])) {
   (async () => {
     if (command === 'seed-hmac-secret') {
       await seedHmacSecret();
