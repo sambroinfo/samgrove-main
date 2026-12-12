@@ -91,12 +91,30 @@ test('Application runtime refuses migration/admin URLs and Supabase legacy admin
   );
 });
 
+test('Application runtime rejects Supabase admin and service roles even when placed in DATABASE_RUNTIME_URL', () => {
+  withTempCa((directory, caPath) => {
+    for (const username of ['postgres.projectref', 'service_role.projectref', 'authenticated.projectref']) {
+      assert.throws(
+        () =>
+          buildRuntimePoolConfig(
+            {
+              DATABASE_RUNTIME_URL: `postgresql://${username}:admin-password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres`,
+              DATABASE_SSL_CA_PATH: caPath,
+            },
+            directory
+          ),
+        /must authenticate as samgrove_app_runtime/
+      );
+    }
+  });
+});
+
 test('Application runtime accepts only the dedicated runtime URL with verified TLS', () => {
   withTempCa((directory, caPath) => {
     const config = buildRuntimePoolConfig(
       {
         DATABASE_RUNTIME_URL:
-          'postgresql://samgrove_app_runtime:runtime%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require',
+          'postgresql://samgrove_app_runtime.projectref:runtime%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require',
         DATABASE_SSL_CA_PATH: caPath,
       },
       directory
@@ -117,9 +135,9 @@ test('Drizzle Kit uses a separate migration URL and verified CA TLS', () => {
     const credentials = buildDrizzleDbCredentials(
       {
         DATABASE_MIGRATION_URL:
-          'postgresql://postgres:admin%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+          'postgresql://postgres.projectref:admin%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
         DATABASE_RUNTIME_URL:
-          'postgresql://samgrove_app_runtime:runtime%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+          'postgresql://samgrove_app_runtime.projectref:runtime%40password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
         DATABASE_SSL_CA_PATH: caPath,
       },
       directory
@@ -132,6 +150,23 @@ test('Drizzle Kit uses a separate migration URL and verified CA TLS', () => {
     assert.equal(
       credentials.ssl && typeof credentials.ssl === 'object' && credentials.ssl.rejectUnauthorized,
       true
+    );
+  });
+});
+
+test('Drizzle Kit refuses non-postgres identities for migration credentials', () => {
+  withTempCa((directory, caPath) => {
+    assert.throws(
+      () =>
+        buildDrizzleDbCredentials(
+          {
+            DATABASE_MIGRATION_URL:
+              'postgresql://samgrove_app_runtime.projectref:runtime-password@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+            DATABASE_SSL_CA_PATH: caPath,
+          },
+          directory
+        ),
+      /must authenticate as the Supabase postgres migration role/
     );
   });
 });
