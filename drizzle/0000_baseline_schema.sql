@@ -1,11 +1,34 @@
--- SAMGROVE Baseline Schema Migration (Non-Destructive / Idempotent)
+-- SAMGROVE Supabase Baseline Schema Migration (Non-Destructive / Idempotent)
 -- Covers all 27 PostgreSQL tables defined in src/db/schema.ts.
--- Safe to baseline existing Cloud SQL databases WITHOUT dropping or modifying existing data.
+-- Target: a fresh Supabase PostgreSQL database. Do not use to baseline legacy Cloud SQL.
 --
--- For existing databases where tables were created prior to Drizzle migration tracking:
---   1. Verify schema drift first (do not apply blind destructive DDL).
---   2. Register this baseline in drizzle.__drizzle_migrations with its SHA-256 hash
---      and created_at timestamp, then run subsequent tracked migrations (0001, 0002).
+-- SECURITY GATE: run as the Supabase postgres role. Public Data API roles are denied
+-- schema access BEFORE any application table is created, preventing an exposure window
+-- between the baseline and the following RLS migration.
+--
+-- Do not mark this migration as applied on an existing database without a reviewed
+-- schema-drift and migration-history reconciliation.
+
+DO $$
+BEGIN
+  IF current_user <> 'postgres' THEN
+    RAISE EXCEPTION 'SAMGROVE Supabase baseline must run as the postgres migration role';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
+     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    RAISE EXCEPTION 'Expected Supabase API roles anon, authenticated, and service_role were not found';
+  END IF;
+END $$;
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated, service_role;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated, service_role;
 
 CREATE TABLE IF NOT EXISTS "platform_identities" (
   "id" serial PRIMARY KEY NOT NULL,
