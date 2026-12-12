@@ -18,7 +18,7 @@ SAMGROVE uses separate database identities:
 - `DATABASE_URL`: deprecated migration-only compatibility alias. The application refuses to use it as a runtime URL.
 - `DATABASE_SSL_CA_PATH`: local path to the downloaded Supabase root CA PEM certificate.
 
-The application pool refuses to start against Supabase if the dedicated runtime URL or CA certificate is missing. It also refuses to fall back to the Supabase `postgres` account through legacy `SQL_*` variables. Drizzle Kit uses the migration URL and the same explicit CA certificate. The TLS configuration keeps `rejectUnauthorized: true`; URL-level SSL options are removed before the driver receives the explicit CA configuration so they cannot override it.
+The application pool refuses to start against Supabase if the dedicated runtime URL or CA certificate is missing. It also refuses to fall back to the Supabase `postgres` account through legacy `SQL_*` variables. For the Session Pooler, use the database role name plus the project ref as the pooler username (for example, `samgrove_app_runtime.ktsvnwivqosdpgkizjzu`); the actual PostgreSQL role remains `samgrove_app_runtime`. Drizzle Kit uses the migration URL and the same explicit CA certificate. The TLS configuration keeps `rejectUnauthorized: true`; URL-level SSL options are removed before the driver receives the explicit CA configuration so they cannot override it.
 
 Example local-only configuration (never commit populated credentials):
 
