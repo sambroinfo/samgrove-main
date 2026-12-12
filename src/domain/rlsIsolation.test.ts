@@ -1505,22 +1505,7 @@ test(
           signedDbOptions
         );
 
-        const seedModule = await (async () => {
-          const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
-          const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
-          try {
-            process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_RLS_TEST_DATABASE_URL!;
-            process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!;
-            return await import('../server/seedData.ts');
-          } finally {
-            if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
-            else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
-            if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
-            else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
-          }
-        })();
-        const { runSeed } = seedModule;
-
+        const { runSeed } = await import('../server/seedData.ts');
         await runSeed(signedDbOptions);
 
         const secondRunMutations: string[] = [];
