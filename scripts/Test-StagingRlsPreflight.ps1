@@ -396,7 +396,7 @@ try {
 
   $depCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", "['pg','drizzle-orm','express','zod','tsx'].forEach((m)=>require.resolve(m)); console.log('NPM_DEPS_OK');")
   if ($depCheck.ExitCode -ne 0) {
-    throw "PREFLIGHT BLOCKED: Required npm packages missing (run 'npm ci' first)."
+    throw "PREFLIGHT BLOCKED: Required local packages are missing; run 'bun install --frozen-lockfile' from the repository root."
   }
 
   $tsxCli = Join-Path (Get-Location).Path "node_modules\tsx\dist\cli.mjs"
