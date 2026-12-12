@@ -7,7 +7,8 @@
 --      a SECURITY DEFINER gatekeeper (transferred to samgrove_security_owner by migration 0002, search_path = pg_catalog)
 --      that validates:
 --        a) HMAC-SHA256 signature against `samgrove_security.signing_secrets` (unreadable by runtime)
---        b) Fresh timestamp window (+/- 60 seconds) + single-use replay-blocking nonce
+--        b) Fresh timestamp window (+/- 60 seconds) + transactionally recorded nonce replay check
+--           (strict at-most-once behavior across rolled-back transactions remains a rollout blocker)
 --        c) Live DB identity/membership truth in `public.users`, `public.tenants`, `public.tenant_memberships`
 --        d) Exact binding to (pg_backend_pid(), pg_current_xact_id()) in `samgrove_security.tx_contexts`
 --   3. RLS policies read ONLY `samgrove_security.current_mode()`, `current_tenant_id()`,
