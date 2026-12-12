@@ -17,7 +17,6 @@ import {
   withTenantDb,
   type SchemaDatabase,
 } from '../db/tenantDb.ts';
-import { runSeed } from '../server/seedData.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1505,6 +1504,20 @@ test(
           },
           signedDbOptions
         );
+
+        const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
+        const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+        process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_RLS_TEST_DATABASE_URL!;
+        process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!;
+        let runSeed: typeof import('../server/seedData.ts').runSeed;
+        try {
+          ({ runSeed } = await import('../server/seedData.ts'));
+        } finally {
+          if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
+          else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
+          if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
+          else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+        }
 
         await runSeed(signedDbOptions);
 
