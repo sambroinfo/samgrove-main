@@ -5,10 +5,16 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
 import { eq, inArray } from 'drizzle-orm';
-import { db, pool } from '../db/index.ts';
 import { roles, tenantMemberships, tenants, users } from '../db/schema.ts';
-import { createApiRouter } from '../server/routes.ts';
-import { ensurePlatformSeeded } from '../server/seedData.ts';
+let db: typeof import('../db/index.ts').db;
+let pool: typeof import('../db/index.ts').pool;
+let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
+let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
+
+const hasAppDbTest =
+  process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
+  Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
+
 import {
   isEligibleForOwnerBootstrap,
   normalizeAuthEmail,
@@ -166,6 +172,18 @@ async function callApi(
 }
 
 before(async () => {
+  if (!hasAppDbTest) return;
+
+  const [databaseModule, routesModule, seedModule] = await Promise.all([
+    import('../db/index.ts'),
+    import('../server/routes.ts'),
+    import('../server/seedData.ts'),
+  ]);
+  db = databaseModule.db;
+  pool = databaseModule.pool;
+  createApiRouter = routesModule.createApiRouter;
+  ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+
   await ensurePlatformSeeded();
   state.prevOwnerEmail = process.env.PLATFORM_OWNER_EMAIL;
 
@@ -191,9 +209,10 @@ before(async () => {
       resolve();
     });
   });
-});
+});;
 
 after(async () => {
+  if (!hasAppDbTest) return;
   await new Promise<void>((resolve) => {
     if (state.server) state.server.close(() => resolve());
     else resolve();
@@ -212,7 +231,7 @@ after(async () => {
   await pool.end();
 });
 
-test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', async () => {
+test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with a dedicated test DATABASE_RUNTIME_URL and CA path' : false }, async () => {
   const runId = crypto.randomBytes(4).toString('hex');
 
   // 1 & 2 & 3. Empty owners table + no PLATFORM_OWNER_EMAIL -> arbitrary first user MUST NOT become owner
