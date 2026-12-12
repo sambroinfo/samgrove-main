@@ -141,7 +141,7 @@ foreach ($ps1 in $ps1Files) {
   $parseTokens = $null
   $parseErrors = $null
   $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1.FullName, [ref]$parseTokens, [ref]$parseErrors)
-  if ($parseErrors -and $parseErrors.Count -gt 0) {
+  if ($parseErrors -and @($parseErrors).Count -gt 0) {
     $errDetails = ($parseErrors | ForEach-Object { "L$($_.Extent.StartLineNumber):C$($_.Extent.StartColumnNumber) $($_.Message)" }) -join " | "
     Add-FailResult "$($ps1.Name): AST parse failed -> $errDetails"
   } else {
@@ -151,10 +151,19 @@ foreach ($ps1 in $ps1Files) {
     }
   }
 
-  $rawText = [System.Text.Encoding]::ASCII.GetString($bytes)
+  $ps7AstHits = @($ast.FindAll({
+    param($node)
+    if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) {
+      return ($node.VariablePath.UserPath -imatch '^(?:global:|script:|local:|private:)?PSStyle$')
+    }
+    if ($node -is [System.Management.Automation.Language.CommandParameterAst]) {
+      return ($node.ParameterName -ieq 'AsHashtable')
+    }
+    return ("$($node.GetType().Name)" -in @('TernaryExpressionAst', 'PipelineChainAst'))
+  }, $true))
   $ps7Tokens = @($parseTokens | Where-Object { "$($_.Kind)" -in @("QuestionQuestion", "QuestionQuestionEquals", "AmpersandAmpersand", "PipePipe") })
-  if (($rawText -match '\$PSStyle\b|-AsHashtable\b') -or $ps7Tokens.Count -gt 0) {
-    Add-FailResult "$($ps1.Name): Contains PowerShell 7+ only construct (`$PSStyle, -AsHashtable, or PS7 operator token)."
+  if ($ps7AstHits.Count -gt 0 -or $ps7Tokens.Count -gt 0) {
+    Add-FailResult "$($ps1.Name): Contains PowerShell 7+ only construct (executable `$PSStyle, -AsHashtable, or PS7 operator/AST node)."
   } else {
     Add-PassResult "$($ps1.Name): No unsupported PowerShell 7+ constructs detected."
   }
@@ -338,14 +347,14 @@ if ($null -eq $preflightAst) {
         'APP_API_KEY=SYNTH_SECRET_ALPHA_98765'
       ) 3 0
 
-      $multiA = @(
-        @(Test-StagingRlsDotEnvLines -FileName ".env" -Lines @('SAMGROVE_RLS_ENFORCED=true')).Blockers +
-        @(Test-StagingRlsDotEnvLines -FileName ".env.local" -Lines @('SAMGROVE_RLS_ENFORCED=false')).Blockers
-      )
-      $multiB = @(
-        @(Test-StagingRlsDotEnvLines -FileName ".env" -Lines @('SAMGROVE_RLS_ENFORCED=false')).Blockers +
-        @(Test-StagingRlsDotEnvLines -FileName ".env.local" -Lines @('SAMGROVE_RLS_ENFORCED=true')).Blockers
-      )
+      $multiResA1 = Test-StagingRlsDotEnvLines -FileName ".env" -Lines @('SAMGROVE_RLS_ENFORCED=true')
+      $multiResA2 = Test-StagingRlsDotEnvLines -FileName ".env.local" -Lines @('SAMGROVE_RLS_ENFORCED=false')
+      $multiA = @($multiResA1.Blockers) + @($multiResA2.Blockers)
+
+      $multiResB1 = Test-StagingRlsDotEnvLines -FileName ".env" -Lines @('SAMGROVE_RLS_ENFORCED=false')
+      $multiResB2 = Test-StagingRlsDotEnvLines -FileName ".env.local" -Lines @('SAMGROVE_RLS_ENFORCED=true')
+      $multiB = @($multiResB1.Blockers) + @($multiResB2.Blockers)
+
       if ($multiA.Count -ne 1 -or $multiB.Count -ne 1) {
         throw "Multi-file duplicate SAMGROVE_RLS_ENFORCED check failed: expected 1 blocker in each order, got $($multiA.Count) and $($multiB.Count)."
       }
@@ -386,6 +395,18 @@ foreach ($reqTool in @("node", "npm", "npx")) {
   }
 }
 
+$hasLocalTsx = (Test-Path -LiteralPath "node_modules\tsx\package.json") -and (
+  (Test-Path -LiteralPath "node_modules\.bin\tsx.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsx")
+)
+$hasLocalTsc = (Test-Path -LiteralPath "node_modules\typescript\bin\tsc") -and (
+  (Test-Path -LiteralPath "node_modules\.bin\tsc.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsc")
+)
+$installHint = if (Test-Path -LiteralPath "bun.lock") {
+  "Install local dependencies first with 'bun install --frozen-lockfile' (this repo uses bun.lock) or 'npm install' (including devDependencies; npm ci requires a package-lock.json)."
+} else {
+  "Install local dependencies first with 'npm install' (including devDependencies)."
+}
+
 if (Get-Command node -ErrorAction SilentlyContinue) {
   $mjsCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @("--check", "scripts\staging-rls-provision.mjs")
   if ($mjsCheck.ExitCode -eq 0) {
@@ -395,7 +416,9 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
   }
 }
 
-if (Get-Command npx -ErrorAction SilentlyContinue) {
+if (-not $hasLocalTsx) {
+  Add-FailResult "Missing local dependency 'tsx' (package.json requires tsx ^4.23.15); offline unit tests could not run. $installHint"
+} elseif (Get-Command npx -ErrorAction SilentlyContinue) {
   $offlineTests = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--test", "src\domain\stagingPreflightLogic.test.ts", "src\domain\domainLogic.test.ts")
   if ($offlineTests.ExitCode -eq 0) {
     Add-PassResult "Offline unit tests (stagingPreflightLogic + domainLogic) passed."
@@ -404,7 +427,9 @@ if (Get-Command npx -ErrorAction SilentlyContinue) {
   }
 }
 
-if (Get-Command npm -ErrorAction SilentlyContinue) {
+if (-not $hasLocalTsc) {
+  Add-FailResult "Missing local devDependency 'typescript' (provides 'tsc' for npm run lint; package.json requires typescript ^7.0.2). $installHint"
+} elseif (Get-Command npm -ErrorAction SilentlyContinue) {
   $lintRes = Invoke-NativeSafe -FilePath "npm" -ArgumentList @("run", "lint")
   if ($lintRes.ExitCode -eq 0) {
     Add-PassResult "npm run lint (tsc --noEmit) passed."
