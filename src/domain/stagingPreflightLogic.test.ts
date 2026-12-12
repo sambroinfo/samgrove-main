@@ -379,11 +379,12 @@ test('Isolated .env* parser handles quotes, escapes, inline comments, duplicates
 });
 
 test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, and doc parity invariants hold', () => {
-  const psScripts = [
+  const entrypointScripts = [
     'scripts/Test-StagingRlsPreflight.ps1',
     'scripts/Invoke-StagingRlsRehearsal.ps1',
     'scripts/Verify-StagingRlsReadiness.ps1',
   ];
+  const psScripts = ['scripts/StagingRls.Common.ps1', ...entrypointScripts];
 
   for (const relPath of psScripts) {
     const buf = fs.readFileSync(path.join(ROOT_DIR, relPath));
@@ -396,27 +397,49 @@ test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, 
     }
 
     const src = buf.toString('ascii');
-    assert.match(src, /Set-StrictMode -Version Latest/);
+    if (entrypointScripts.includes(relPath)) {
+      assert.match(src, /Set-StrictMode -Version Latest/);
+    }
     assert.equal(src.includes('.FullName') && /proxyCmd\.FullName/.test(src), false, `${relPath} must not use $proxyCmd.FullName`);
     if (relPath !== 'scripts/Verify-StagingRlsReadiness.ps1') {
       assert.equal(/\$PSStyle\b|-AsHashtable\b/.test(src), false, `${relPath} must not use PowerShell 7-only features`);
     } else {
       const nonDetectorLines = src
         .split(/\r?\n/)
-        .filter((line) => !line.includes('rawText -match') && !line.includes('Add-FailResult'))
+        .filter((line) => !line.includes('rawText -match') && !line.includes('Add-FailResult') && !line.includes('VariablePath') && !line.includes('ParameterName'))
         .join('\n');
       assert.equal(/\$PSStyle\b|-AsHashtable\b/.test(nonDetectorLines), false, `${relPath} must not use PowerShell 7-only features outside detector checks`);
     }
   }
 
+  const commonSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/StagingRls.Common.ps1'), 'utf8');
+  assert.match(commonSrc, /function Invoke-NativePiped/);
+  assert.match(commonSrc, /function Invoke-NativeDirect/);
+  assert.match(commonSrc, /function Invoke-NativeSafe/);
+  assert.match(commonSrc, /\[switch\]\$DiscardOutput/);
+  assert.match(commonSrc, /print-access-token"\)\s+-SuppressStderr\s+-DiscardOutput/);
+  assert.match(commonSrc, /\$proxyCmd\.Source/);
+  assert.match(commonSrc, /IPGlobalProperties/);
+  assert.match(commonSrc, /ZeroFreeBSTR/);
+  assert.match(commonSrc, /Clear-History/);
+  assert.match(commonSrc, /Stop-Process/);
+
   const preflightSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/Test-StagingRlsPreflight.ps1'), 'utf8');
+  assert.match(preflightSrc, /StagingRls\.Common\.ps1/);
+  assert.match(preflightSrc, /\$PSScriptRoot/);
   assert.match(preflightSrc, /function Test-StagingRlsEnvEntries/);
   assert.match(preflightSrc, /function Test-StagingRlsDotEnvLines/);
   assert.match(preflightSrc, /\[string\]::IsNullOrEmpty\(\$val\)/);
   assert.match(preflightSrc, /\^SQL_\.\*\(PASSWORD\|SECRET\|KEY\|TOKEN\|URI\|URL\)\$/);
   assert.match(preflightSrc, /originalEnvState/);
-  const sqlBlocks = [...preflightSrc.matchAll(/\$sql[A-Za-z0-9_]*\s*=\s*@'([\s\S]*?)'@/g)].map((m) => m[1]);
-  assert.ok(sqlBlocks.length >= 5, `Expected >= 5 SQL query blocks in preflight script, got ${sqlBlocks.length}`);
+  assert.match(preflightSrc, /Save-TrackedEnvState/);
+  assert.match(preflightSrc, /Invoke-StagingRlsCleanup/);
+  assert.match(preflightSrc, /Assert-GcloudAdcReady/);
+  assert.equal(/print-access-token/.test(preflightSrc), false, 'Preflight must call Assert-GcloudAdcReady rather than direct print-access-token');
+
+  const combinedPreflightSqlSrc = `${preflightSrc}\n${commonSrc}`;
+  const sqlBlocks = [...combinedPreflightSqlSrc.matchAll(/\$sql[A-Za-z0-9_]*\s*=\s*@'([\s\S]*?)'@/g)].map((m) => m[1]);
+  assert.ok(sqlBlocks.length >= 5, `Expected >= 5 SQL query blocks across preflight + common helper, got ${sqlBlocks.length}`);
   for (const sqlBlock of sqlBlocks) {
     assert.equal(
       /\b(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|GRANT|REVOKE)\b/i.test(sqlBlock),
@@ -426,14 +449,23 @@ test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, 
   }
 
   const rehearsalSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/Invoke-StagingRlsRehearsal.ps1'), 'utf8');
-  assert.match(rehearsalSrc, /\$proxyCmd\.Source/);
-  assert.match(rehearsalSrc, /function Invoke-NativeSafe/);
+  assert.match(rehearsalSrc, /StagingRls\.Common\.ps1/);
+  assert.match(rehearsalSrc, /\$PSScriptRoot/);
+  assert.match(rehearsalSrc, /Resolve-CloudSqlProxyExecutable/);
+  assert.match(rehearsalSrc, /Assert-LoopbackPortAvailable/);
+  assert.match(rehearsalSrc, /Assert-GcloudAdcReady/);
+  assert.equal(/print-access-token/.test(rehearsalSrc), false, 'Rehearsal must call Assert-GcloudAdcReady rather than direct print-access-token');
   assert.match(rehearsalSrc, /--no-install",\s*"tsx"/);
-  assert.match(rehearsalSrc, /IPGlobalProperties/);
   assert.match(rehearsalSrc, /pg_auth_members/);
   assert.match(rehearsalSrc, /pg_default_acl/);
   assert.match(rehearsalSrc, /originalEnvState/);
+  assert.match(rehearsalSrc, /Invoke-StagingRlsCleanup/);
   assert.match(rehearsalSrc, /0002_least_privilege_runtime_role_down\.sql[\s\S]*0001_rls_policies_down\.sql/);
+
+  const verifierSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/Verify-StagingRlsReadiness.ps1'), 'utf8');
+  assert.match(verifierSrc, /StagingRls\.Common\.ps1/);
+  assert.match(verifierSrc, /Invoke-NativeSafe case 4 \(ADC token discard\)/);
+  assert.match(verifierSrc, /Invoke-NativeSafe ErrorActionPreference restoration/);
 
   const winDoc = fs.readFileSync(path.join(ROOT_DIR, 'docs/WINDOWS_STAGING_RLS_EXECUTION.md'), 'utf8');
   assert.match(winDoc, /Verify-StagingRlsReadiness\.ps1/);

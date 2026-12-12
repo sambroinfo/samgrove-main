@@ -9,15 +9,17 @@
     2. Verifies repository root and required RLS staging / rollback / doc files.
     3. Verifies pure 7-bit ASCII (no UTF-8/UTF-16 BOM) and native PowerShell 5.1
        AST parsing on every .ps1 script in scripts\.
-    4. Checks static PS 5.1 compatibility and read-only SQL invariants on preflight.
-    5. Extracts the actual Test-StagingRlsEnvEntries and Test-StagingRlsDotEnvLines
-       functions from scripts\Test-StagingRlsPreflight.ps1 AST in memory (without
-       executing preflight or reading real .env* files) and runs an isolated synthetic
-       test suite covering null/absent/empty/whitespace/malformed/duplicate/credential
-       and secret-redaction guarantees.
+    4. Checks static PS 5.1 compatibility, complexity, ADC token discard, and read-only
+       SQL/cleanup invariants across preflight, rehearsal, and shared common helpers.
+    5. Extracts the actual parser/env functions from scripts\Test-StagingRlsPreflight.ps1
+       and Invoke-NativeSafe helpers from scripts\StagingRls.Common.ps1 in memory
+       (without executing preflight or reading real .env* files) and runs isolated
+       synthetic tests covering all 56 parser/env/redaction cases plus all
+       Invoke-NativeSafe behavior combinations.
     6. Confirms live $env:SAMGROVE_RLS_ENFORCED is currently unset or disabled.
-    7. Runs offline Node syntax check, offline TypeScript lint (tsc --noEmit), and
-       offline unit tests without connecting to PostgreSQL or GCP.
+    7. Dot-sources StagingRls.Common.ps1 and runs offline Node syntax check, direct
+       Node dependency resolution + unit tests (via tsx dist/cli.mjs), TypeScript
+       check (tsc --noEmit), and no-.bin-shim self-tests without PostgreSQL or GCP.
 
   Returns exit code 0 only if all automated readiness gates pass; otherwise exits nonzero.
   Does not modify environment variables, repository files, or database/cloud state.
@@ -51,22 +53,114 @@ function Add-FailResult {
   Write-Host ("  [FAIL] {0}" -f $Message) -ForegroundColor Red
 }
 
-function Invoke-NativeSafe {
+$commonHelperPath = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { Join-Path $PSScriptRoot "StagingRls.Common.ps1" } else { Join-Path (Get-Location).Path "scripts\StagingRls.Common.ps1" }
+
+function Test-SemverCaretSatisfied {
   param(
-    [Parameter(Mandatory = $true)][string]$FilePath,
-    [Parameter()][string[]]$ArgumentList = @()
+    [Parameter(Mandatory = $true)][string]$InstalledVersion,
+    [Parameter(Mandatory = $true)][string]$DeclaredRange
   )
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    $rawOut = @(& $FilePath @ArgumentList 2>&1)
-    $exitCode = $LASTEXITCODE
-    return @{
-      ExitCode = $exitCode
-      Output   = @($rawOut | Where-Object { $null -ne $_ } | ForEach-Object { "$_" })
+  $instMatch = [regex]::Match($InstalledVersion.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$')
+  if (-not $instMatch.Success) { return $false }
+  $instMajor = [int]$instMatch.Groups[1].Value
+  $instMinor = [int]$instMatch.Groups[2].Value
+  $instPatch = [int]$instMatch.Groups[3].Value
+
+  $rangeMatch = [regex]::Match($DeclaredRange.Trim(), '^([\^~]?)\s*(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$')
+  if (-not $rangeMatch.Success) { return $false }
+  $op = $rangeMatch.Groups[1].Value
+  $reqMajor = [int]$rangeMatch.Groups[2].Value
+  $reqMinor = [int]$rangeMatch.Groups[3].Value
+  $reqPatch = [int]$rangeMatch.Groups[4].Value
+
+  $instVer = [version]::new($instMajor, $instMinor, $instPatch)
+  $lowerVer = [version]::new($reqMajor, $reqMinor, $reqPatch)
+  if ($instVer -lt $lowerVer) { return $false }
+
+  if ($op -eq "") {
+    $upperVer = [version]::new($reqMajor, $reqMinor, $reqPatch + 1)
+  } elseif ($op -eq "~") {
+    $upperVer = [version]::new($reqMajor, $reqMinor + 1, 0)
+  } elseif ($reqMajor -gt 0) {
+    $upperVer = [version]::new($reqMajor + 1, 0, 0)
+  } elseif ($reqMinor -gt 0) {
+    $upperVer = [version]::new(0, $reqMinor + 1, 0)
+  } else {
+    $upperVer = [version]::new(0, 0, $reqPatch + 1)
+  }
+  return ($instVer -lt $upperVer)
+}
+
+function Resolve-LocalNodePackage {
+  param(
+    [Parameter(Mandatory = $true)][string]$RootDir,
+    [Parameter(Mandatory = $true)][string]$PackageName,
+    [Parameter(Mandatory = $true)][string]$EntrypointRelativePath,
+    [Parameter(Mandatory = $true)][string]$DeclaredRange
+  )
+  $manifestRelPath = "node_modules\$PackageName\package.json"
+  $manifestPath = Join-Path $RootDir $manifestRelPath
+  $entryPath = Join-Path $RootDir $EntrypointRelativePath
+
+  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    return [pscustomobject]@{
+      Valid          = $false
+      Version        = $null
+      EntrypointPath = $null
+      Reason         = "Manifest not found: $manifestRelPath"
     }
-  } finally {
-    $ErrorActionPreference = $prevEap
+  }
+
+  $manifest = $null
+  try {
+    $rawJson = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($rawJson)) {
+      throw "Empty manifest JSON."
+    }
+    $manifest = $rawJson | ConvertFrom-Json -ErrorAction Stop
+  } catch {
+    return [pscustomobject]@{
+      Valid          = $false
+      Version        = $null
+      EntrypointPath = $null
+      Reason         = "Malformed package manifest '$manifestRelPath': $($_.Exception.Message)"
+    }
+  }
+
+  $pkgName = [string](Get-JsonProp -Object $manifest -Name "name")
+  $pkgVersion = [string](Get-JsonProp -Object $manifest -Name "version")
+  if ($pkgName -ne $PackageName -or [string]::IsNullOrWhiteSpace($pkgVersion)) {
+    return [pscustomobject]@{
+      Valid          = $false
+      Version        = $pkgVersion
+      EntrypointPath = $null
+      Reason         = "Invalid name/version in '$manifestRelPath' (name='$pkgName', version='$pkgVersion')."
+    }
+  }
+
+  if (-not (Test-SemverCaretSatisfied -InstalledVersion $pkgVersion -DeclaredRange $DeclaredRange)) {
+    return [pscustomobject]@{
+      Valid          = $false
+      Version        = $pkgVersion
+      EntrypointPath = $null
+      Reason         = "Installed '$PackageName@$pkgVersion' does not satisfy declared range '$DeclaredRange'."
+    }
+  }
+
+  if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) {
+    return [pscustomobject]@{
+      Valid          = $false
+      Version        = $pkgVersion
+      EntrypointPath = $null
+      Reason         = "Executable entrypoint missing: $EntrypointRelativePath (manifest alone is insufficient)."
+    }
+  }
+
+  return [pscustomobject]@{
+    Valid          = $true
+    Version        = $pkgVersion
+    EntrypointPath = $entryPath
+    Reason         = "Resolved $PackageName@$pkgVersion -> $EntrypointRelativePath"
   }
 }
 
@@ -95,6 +189,7 @@ $requiredFiles = @(
   "drizzle\0002_least_privilege_runtime_role.sql",
   "drizzle\rollback\0001_rls_policies_down.sql",
   "drizzle\rollback\0002_least_privilege_runtime_role_down.sql",
+  "scripts\StagingRls.Common.ps1",
   "scripts\Test-StagingRlsPreflight.ps1",
   "scripts\Invoke-StagingRlsRehearsal.ps1",
   "scripts\staging-rls-provision.mjs",
@@ -116,9 +211,10 @@ if ($missingFiles.Count -eq 0) {
 Write-Host "`n[3/7] Checking encoding (pure 7-bit ASCII, no BOM) and PS 5.1 AST parse..." -ForegroundColor Cyan
 $ps1Files = @(Get-ChildItem -Path "scripts" -Filter "*.ps1" -File | Sort-Object Name)
 $preflightAst = $null
+$commonAst = $null
 
-if ($ps1Files.Count -lt 3) {
-  Add-FailResult "Expected at least 3 .ps1 files in scripts\, found $($ps1Files.Count)."
+if ($ps1Files.Count -lt 4) {
+  Add-FailResult "Expected at least 4 .ps1 files in scripts\, found $($ps1Files.Count)."
 }
 
 foreach ($ps1 in $ps1Files) {
@@ -148,6 +244,8 @@ foreach ($ps1 in $ps1Files) {
     Add-PassResult "$($ps1.Name): Native PowerShell AST parsed with 0 errors."
     if ($ps1.Name -eq "Test-StagingRlsPreflight.ps1") {
       $preflightAst = $ast
+    } elseif ($ps1.Name -eq "StagingRls.Common.ps1") {
+      $commonAst = $ast
     }
   }
 
@@ -170,12 +268,16 @@ foreach ($ps1 in $ps1Files) {
 }
 
 # -----------------------------------------------------------------------------
-# 4. Static Read-Only & Safety Invariants on Preflight Script
+# 4. Static Read-Only, Safety, ADC-Discard & Complexity Invariants
 # -----------------------------------------------------------------------------
-Write-Host "`n[4/7] Verifying static read-only invariants on Test-StagingRlsPreflight.ps1..." -ForegroundColor Cyan
-if (Test-Path -LiteralPath "scripts\Test-StagingRlsPreflight.ps1") {
+Write-Host "`n[4/7] Verifying static read-only, shared-helper, ADC-discard, and complexity invariants..." -ForegroundColor Cyan
+if ((Test-Path -LiteralPath "scripts\Test-StagingRlsPreflight.ps1") -and (Test-Path -LiteralPath "scripts\StagingRls.Common.ps1") -and (Test-Path -LiteralPath "scripts\Invoke-StagingRlsRehearsal.ps1")) {
   $pfSrc = [System.IO.File]::ReadAllText((Resolve-Path "scripts\Test-StagingRlsPreflight.ps1").Path)
-  $sqlMatches = [regex]::Matches($pfSrc, '\$sql[A-Za-z0-9_]*\s*=\s*@''([\s\S]*?)''@')
+  $rhSrc = [System.IO.File]::ReadAllText((Resolve-Path "scripts\Invoke-StagingRlsRehearsal.ps1").Path)
+  $cmSrc = [System.IO.File]::ReadAllText((Resolve-Path "scripts\StagingRls.Common.ps1").Path)
+
+  $combinedPfSrc = $pfSrc + "`n" + $cmSrc
+  $sqlMatches = [regex]::Matches($combinedPfSrc, '\$sql[A-Za-z0-9_]*\s*=\s*@''([\s\S]*?)''@')
   $mutatingSqlBlocks = @()
   foreach ($m in $sqlMatches) {
     $sqlBlock = $m.Groups[1].Value
@@ -184,47 +286,104 @@ if (Test-Path -LiteralPath "scripts\Test-StagingRlsPreflight.ps1") {
     }
   }
   if ($sqlMatches.Count -lt 5) {
-    Add-FailResult "Expected >= 5 read-only SQL query blocks in Test-StagingRlsPreflight.ps1, found $($sqlMatches.Count)."
+    Add-FailResult "Expected >= 5 read-only SQL query blocks across Test-StagingRlsPreflight.ps1 + StagingRls.Common.ps1, found $($sqlMatches.Count)."
   } elseif ($mutatingSqlBlocks.Count -gt 0) {
-    Add-FailResult "Test-StagingRlsPreflight.ps1 contains mutating SQL statements inside SQL query blocks."
+    Add-FailResult "Read-only SQL check failed: mutating SQL statements found across preflight + shared helper."
   } else {
-    Add-PassResult "Test-StagingRlsPreflight.ps1 SQL query blocks ($($sqlMatches.Count)) contain no mutating SQL/DDL statements."
+    Add-PassResult "Preflight + shared helper SQL query blocks ($($sqlMatches.Count)) contain no mutating SQL/DDL statements."
   }
 
-  if ($pfSrc -match 'originalEnvState' -and $pfSrc -match 'Clear-History' -and $pfSrc -match 'Stop-Process') {
-    Add-PassResult "Test-StagingRlsPreflight.ps1 includes env restore, proxy PID stop, and history clear lifecycle."
+  $hasSharedLifecycle = (
+    $pfSrc -match 'StagingRls\.Common\.ps1' -and
+    $rhSrc -match 'StagingRls\.Common\.ps1' -and
+    $pfSrc -match 'Save-TrackedEnvState' -and
+    $pfSrc -match 'Invoke-StagingRlsCleanup' -and
+    $cmSrc -match 'ZeroFreeBSTR' -and
+    $cmSrc -match 'Clear-History' -and
+    $cmSrc -match 'Stop-Process'
+  )
+  if ($hasSharedLifecycle) {
+    Add-PassResult "Preflight & rehearsal dot-source StagingRls.Common.ps1 and enforce env restore, SecureString zeroing, proxy PID stop, and history clear."
   } else {
-    Add-FailResult "Test-StagingRlsPreflight.ps1 is missing expected cleanup lifecycle controls."
+    Add-FailResult "Preflight, rehearsal, or StagingRls.Common.ps1 is missing expected shared helper or cleanup lifecycle controls."
+  }
+
+  $adcDiscardSafe = (
+    $pfSrc -match 'Assert-GcloudAdcReady' -and
+    $rhSrc -match 'Assert-GcloudAdcReady' -and
+    $cmSrc -match 'print-access-token"\)\s+-SuppressStderr\s+-DiscardOutput' -and
+    $pfSrc -notmatch 'print-access-token' -and
+    $rhSrc -notmatch 'print-access-token'
+  )
+  if ($adcDiscardSafe) {
+    Add-PassResult "Google ADC token check always uses -SuppressStderr -DiscardOutput via Assert-GcloudAdcReady."
+  } else {
+    Add-FailResult "Google ADC print-access-token check must route through Assert-GcloudAdcReady with -SuppressStderr -DiscardOutput."
+  }
+
+  if ($null -ne $commonAst) {
+    $commonFuncs = @($commonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    $maxAllowedComplexity = 15
+    $overLimit = @()
+    foreach ($fn in $commonFuncs) {
+      $branchNodes = @($fn.Body.FindAll({
+        param($n)
+        ($n -is [System.Management.Automation.Language.IfStatementAst]) -or
+        ($n -is [System.Management.Automation.Language.ForStatementAst]) -or
+        ($n -is [System.Management.Automation.Language.ForEachStatementAst]) -or
+        ($n -is [System.Management.Automation.Language.WhileStatementAst]) -or
+        ($n -is [System.Management.Automation.Language.CatchClauseAst]) -or
+        ($n -is [System.Management.Automation.Language.SwitchStatementAst])
+      }, $true))
+      if ($branchNodes.Count -gt $maxAllowedComplexity) {
+        $overLimit += "$($fn.Name)=$($branchNodes.Count)"
+      }
+    }
+    $invokeFn = $commonFuncs | Where-Object { $_.Name -eq "Invoke-NativeSafe" } | Select-Object -First 1
+    if ($null -eq $invokeFn) {
+      Add-FailResult "Invoke-NativeSafe definition missing from StagingRls.Common.ps1."
+    } elseif ($overLimit.Count -gt 0) {
+      Add-FailResult "Shared functions exceed branch-complexity budget ($maxAllowedComplexity): $($overLimit -join ', ')"
+    } else {
+      Add-PassResult "All $($commonFuncs.Count) functions in StagingRls.Common.ps1 remain well within complexity limits (<= $maxAllowedComplexity)."
+    }
   }
 }
 
 # -----------------------------------------------------------------------------
-# 5. Execute Isolated Synthetic Tests on ACTUAL Preflight AST Functions
+# 5. Execute Isolated Synthetic Tests on ACTUAL Preflight & Common AST Functions
 # -----------------------------------------------------------------------------
-Write-Host "`n[5/7] Executing isolated synthetic tests against actual preflight parser & env functions..." -ForegroundColor Cyan
-if ($null -eq $preflightAst) {
-  Add-FailResult "Cannot execute AST function tests because Test-StagingRlsPreflight.ps1 AST was unavailable."
+Write-Host "`n[5/7] Executing isolated synthetic tests against actual preflight parser, env, and Invoke-NativeSafe functions..." -ForegroundColor Cyan
+if ($null -eq $preflightAst -or $null -eq $commonAst) {
+  Add-FailResult "Cannot execute AST function tests because preflight or common AST was unavailable."
 } else {
   $fnAsts = @($preflightAst.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
     ($node.Name -in @("Test-StagingRlsEnvEntries", "Test-StagingRlsDotEnvLines"))
   }, $true))
+  $commonFnAsts = @($commonAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    ($node.Name -in @("Get-JsonProp", "Invoke-NativePiped", "Invoke-NativeDirect", "Invoke-NativeSafe"))
+  }, $true))
 
   $envFnAst = $fnAsts | Where-Object { $_.Name -eq "Test-StagingRlsEnvEntries" } | Select-Object -First 1
   $dotEnvFnAst = $fnAsts | Where-Object { $_.Name -eq "Test-StagingRlsDotEnvLines" } | Select-Object -First 1
+  $invokeSafeAst = $commonFnAsts | Where-Object { $_.Name -eq "Invoke-NativeSafe" } | Select-Object -First 1
 
-  if ($null -eq $envFnAst -or $null -eq $dotEnvFnAst) {
-    Add-FailResult "Failed locating Test-StagingRlsEnvEntries or Test-StagingRlsDotEnvLines in Test-StagingRlsPreflight.ps1."
+  if ($null -eq $envFnAst -or $null -eq $dotEnvFnAst -or $null -eq $invokeSafeAst) {
+    Add-FailResult "Failed locating required AST function definitions in preflight or StagingRls.Common.ps1."
   } else {
-    # Compile and invoke inside an isolated scriptblock so caller scope stays clean
+    $commonFnSrc = ($commonFnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
     $isolatedRunner = {
-      param([string]$EnvFnSrc, [string]$DotEnvFnSrc)
+      param([string]$EnvFnSrc, [string]$DotEnvFnSrc, [string]$CommonFnSrc)
       Set-StrictMode -Version Latest
       $ErrorActionPreference = "Stop"
 
       . ([scriptblock]::Create($EnvFnSrc))
       . ([scriptblock]::Create($DotEnvFnSrc))
+      . ([scriptblock]::Create($CommonFnSrc))
 
       $assertions = New-Object System.Collections.Generic.List[string]
       $synthSecrets = @(
@@ -236,46 +395,36 @@ if ($null -eq $preflightAst) {
         'C:\\synth\\path\\secret_key'
       )
 
-      function Assert-EnvCase {
-        param([string]$Label, [object[]]$Entries, [int]$ExpectedBlockers, [int]$ExpectedManuals = -1)
-        $res = Test-StagingRlsEnvEntries -EnvEntries $Entries
-        $bCount = @($res.Blockers).Count
-        $mCount = @($res.ManualChecks).Count
+      function Assert-RedactedMessages {
+        param([string]$Kind, [string]$Label, [object]$Result, [int]$ExpectedBlockers, [int]$ExpectedManuals)
+        $bCount = @($Result.Blockers).Count
+        $mCount = @($Result.ManualChecks).Count
         if ($bCount -ne $ExpectedBlockers) {
-          throw "ENV case '$Label' failed: expected $ExpectedBlockers blocker(s), got $bCount -> $($res.Blockers -join '; ')"
+          throw "$Kind case '$Label' failed: expected $ExpectedBlockers blocker(s), got $bCount -> $($Result.Blockers -join '; ')"
         }
         if ($ExpectedManuals -ge 0 -and $mCount -ne $ExpectedManuals) {
-          throw "ENV case '$Label' failed: expected $ExpectedManuals manual check(s), got $mCount"
+          throw "$Kind case '$Label' failed: expected $ExpectedManuals manual check(s), got $mCount"
         }
-        foreach ($msg in (@($res.Blockers) + @($res.ManualChecks))) {
+        foreach ($msg in (@($Result.Blockers) + @($Result.ManualChecks))) {
           foreach ($sec in $synthSecrets) {
             if ($msg.Contains($sec)) {
-              throw "REDACTION FAILURE in ENV case '$Label': secret literal leaked in message."
+              throw "REDACTION FAILURE in $Kind case '$Label': secret literal leaked in message."
             }
           }
         }
         $assertions.Add($Label)
       }
 
+      function Assert-EnvCase {
+        param([string]$Label, [object[]]$Entries, [int]$ExpectedBlockers, [int]$ExpectedManuals = -1)
+        $res = Test-StagingRlsEnvEntries -EnvEntries $Entries
+        Assert-RedactedMessages -Kind "ENV" -Label $Label -Result $res -ExpectedBlockers $ExpectedBlockers -ExpectedManuals $ExpectedManuals
+      }
+
       function Assert-DotEnvCase {
         param([string]$Label, [string[]]$Lines, [int]$ExpectedBlockers, [int]$ExpectedManuals = -1)
         $res = Test-StagingRlsDotEnvLines -FileName ".env.synthetic" -Lines $Lines
-        $bCount = @($res.Blockers).Count
-        $mCount = @($res.ManualChecks).Count
-        if ($bCount -ne $ExpectedBlockers) {
-          throw "DOTENV case '$Label' failed: expected $ExpectedBlockers blocker(s), got $bCount -> $($res.Blockers -join '; ')"
-        }
-        if ($ExpectedManuals -ge 0 -and $mCount -ne $ExpectedManuals) {
-          throw "DOTENV case '$Label' failed: expected $ExpectedManuals manual check(s), got $mCount"
-        }
-        foreach ($msg in (@($res.Blockers) + @($res.ManualChecks))) {
-          foreach ($sec in $synthSecrets) {
-            if ($msg.Contains($sec)) {
-              throw "REDACTION FAILURE in DOTENV case '$Label': secret literal leaked in message."
-            }
-          }
-        }
-        $assertions.Add($Label)
+        Assert-RedactedMessages -Kind "DOTENV" -Label $Label -Result $res -ExpectedBlockers $ExpectedBlockers -ExpectedManuals $ExpectedManuals
       }
 
       # --- Live Env Cases (StrictMode + null + absent + empty + whitespace + case + credentials) ---
@@ -360,12 +509,75 @@ if ($null -eq $preflightAst) {
       }
       $assertions.Add("multi-file duplicate SAMGROVE_RLS_ENFORCED")
 
+      # --- Invoke-NativeSafe Behavior Combination Tests (if node is available) ---
+      if ($null -ne (Get-Command "node" -ErrorAction SilentlyContinue)) {
+        $probeScript = "const fs=require('fs');const s=process.argv.includes('--read-stdin')?fs.readFileSync(0,'utf8').trim():'direct';process.stdout.write('OUT:'+s+'\n');process.stderr.write('ERR:'+s+'\n');const idx=process.argv.indexOf('--code');process.exit(idx>=0?Number(process.argv[idx+1]):0);"
+        $tokenProbe = "process.stdout.write('ya29.SYNTH_ADC_TOKEN_DO_NOT_RETAIN\n');process.stderr.write('ADC_STDERR_NOISE\n');process.exit(0);"
+
+        # 1. Direct, captured, stderr unsuppressed, exit 0
+        $r1 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript)
+        if ($r1.ExitCode -ne 0 -or (($r1.Output -join "|") -notmatch 'OUT:direct')) { throw "Invoke-NativeSafe case 1 (direct capture) failed." }
+        $assertions.Add("Invoke-NativeSafe direct capture")
+
+        # 2. Direct, captured, -SuppressStderr, exit 0
+        $r2 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript) -SuppressStderr
+        if ($r2.ExitCode -ne 0 -or (($r2.Output -join "|") -ne 'OUT:direct')) { throw "Invoke-NativeSafe case 2 (direct suppress stderr) failed." }
+        $assertions.Add("Invoke-NativeSafe direct suppress stderr")
+
+        # 3. Direct, -DiscardOutput, stderr unsuppressed, exit 0
+        $r3 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript) -DiscardOutput
+        if ($r3.ExitCode -ne 0 -or $r3.Output.Count -ne 0) { throw "Invoke-NativeSafe case 3 (direct discard output) failed." }
+        $assertions.Add("Invoke-NativeSafe direct discard output")
+
+        # 4. Direct, -DiscardOutput -SuppressStderr (ADC token leak guard), exit 0
+        $r4 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $tokenProbe) -SuppressStderr -DiscardOutput
+        if ($r4.ExitCode -ne 0 -or $r4.Output.Count -ne 0) { throw "Invoke-NativeSafe case 4 (ADC token discard) failed." }
+        $assertions.Add("Invoke-NativeSafe ADC token discard")
+
+        # 5. Piped stdin, captured, stderr unsuppressed, exit 0
+        $r5 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_pipe"
+        if ($r5.ExitCode -ne 0 -or (($r5.Output -join "|") -notmatch 'OUT:hello_pipe')) { throw "Invoke-NativeSafe case 5 (piped capture) failed." }
+        $assertions.Add("Invoke-NativeSafe piped capture")
+
+        # 6. Piped stdin, captured, -SuppressStderr, exit 0
+        $r6 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_sup" -SuppressStderr
+        if ($r6.ExitCode -ne 0 -or (($r6.Output -join "|") -ne 'OUT:hello_sup')) { throw "Invoke-NativeSafe case 6 (piped suppress stderr) failed." }
+        $assertions.Add("Invoke-NativeSafe piped suppress stderr")
+
+        # 7. Piped stdin, -DiscardOutput, stderr unsuppressed, exit 0
+        $r7 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_disc" -DiscardOutput
+        if ($r7.ExitCode -ne 0 -or $r7.Output.Count -ne 0) { throw "Invoke-NativeSafe case 7 (piped discard output) failed." }
+        $assertions.Add("Invoke-NativeSafe piped discard output")
+
+        # 8. Piped stdin, -DiscardOutput -SuppressStderr, non-zero exit 7
+        $r8 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin", "--code", "7") -StdinText "hello_err" -SuppressStderr -DiscardOutput
+        if ($r8.ExitCode -ne 7 -or $r8.Output.Count -ne 0) { throw "Invoke-NativeSafe case 8 (piped discard nonzero exit) failed." }
+        $assertions.Add("Invoke-NativeSafe piped discard nonzero exit")
+
+        # 9. $ErrorActionPreference restoration under both Stop and SilentlyContinue + exception path
+        $ErrorActionPreference = "Stop"
+        $null = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--code", "3") -SuppressStderr -DiscardOutput
+        if ($ErrorActionPreference -ne "Stop") { throw "Invoke-NativeSafe failed restoring ErrorActionPreference=Stop." }
+        $ErrorActionPreference = "SilentlyContinue"
+        try { $null = Invoke-NativeSafe -FilePath "nonexistent_samgrove_cmd_xyz" } catch { }
+        if ($ErrorActionPreference -ne "SilentlyContinue") { throw "Invoke-NativeSafe failed restoring ErrorActionPreference=SilentlyContinue after exception." }
+        $ErrorActionPreference = "Stop"
+        $assertions.Add("Invoke-NativeSafe ErrorActionPreference restoration")
+
+        # 10. Get-JsonProp null-safety under StrictMode
+        $objSample = [pscustomobject]@{ alpha = "ok" }
+        if ((Get-JsonProp -Object $objSample -Name "alpha") -ne "ok" -or $null -ne (Get-JsonProp -Object $objSample -Name "missing") -or $null -ne (Get-JsonProp -Object $null -Name "alpha")) {
+          throw "Get-JsonProp StrictMode check failed."
+        }
+        $assertions.Add("Get-JsonProp StrictMode")
+      }
+
       return $assertions.Count
     }
 
     try {
-      $passedAssertions = & $isolatedRunner $envFnAst.Extent.Text $dotEnvFnAst.Extent.Text
-      Add-PassResult "Executed $passedAssertions isolated PowerShell 5.1 parser/env/redaction test groups successfully."
+      $passedAssertions = & $isolatedRunner $envFnAst.Extent.Text $dotEnvFnAst.Extent.Text $commonFnSrc
+      Add-PassResult "Executed $passedAssertions isolated PowerShell 5.1 parser/env/redaction/Invoke-NativeSafe test groups successfully."
     } catch {
       Add-FailResult ("Isolated AST parser/env test failed: " + $_.Exception.Message)
     }
@@ -388,53 +600,143 @@ if ([string]::IsNullOrEmpty($rlsEnvVal)) {
 # -----------------------------------------------------------------------------
 # 7. Offline Node / TypeScript Verification (Zero PostgreSQL / Cloud Calls)
 # -----------------------------------------------------------------------------
-Write-Host "`n[7/7] Running offline Node syntax, TypeScript lint, and offline unit tests..." -ForegroundColor Cyan
-foreach ($reqTool in @("node", "npm", "npx")) {
-  if (-not (Get-Command $reqTool -ErrorAction SilentlyContinue)) {
-    Add-FailResult "Required tool '$reqTool' is not on PATH."
-  }
-}
-
-$hasLocalTsx = (Test-Path -LiteralPath "node_modules\tsx\package.json") -and (
-  (Test-Path -LiteralPath "node_modules\.bin\tsx.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsx")
-)
-$hasLocalTsc = (Test-Path -LiteralPath "node_modules\typescript\bin\tsc") -and (
-  (Test-Path -LiteralPath "node_modules\.bin\tsc.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsc")
-)
-$installHint = if (Test-Path -LiteralPath "bun.lock") {
-  "Install local dependencies first with 'bun install --frozen-lockfile' (this repo uses bun.lock) or 'npm install' (including devDependencies; npm ci requires a package-lock.json)."
+Write-Host "`n[7/7] Running offline Node syntax, direct Node dependency resolution, unit tests, and TypeScript check..." -ForegroundColor Cyan
+if ($null -eq $commonAst -or -not (Test-Path -LiteralPath $commonHelperPath -PathType Leaf)) {
+  Add-FailResult "Cannot load shared helper '$commonHelperPath' because it is missing or failed AST validation."
 } else {
-  "Install local dependencies first with 'npm install' (including devDependencies)."
-}
-
-if (Get-Command node -ErrorAction SilentlyContinue) {
-  $mjsCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @("--check", "scripts\staging-rls-provision.mjs")
-  if ($mjsCheck.ExitCode -eq 0) {
-    Add-PassResult "node --check scripts\staging-rls-provision.mjs succeeded."
+  . $commonHelperPath
+  $hasNode = $null -ne (Get-Command "node" -ErrorAction SilentlyContinue)
+  if (-not $hasNode) {
+    Add-FailResult "Required tool 'node' is not on PATH."
   } else {
-    Add-FailResult ("node --check failed: " + ($mjsCheck.Output -join " | "))
+    $nodeVerRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-v")
+    if ($null -ne $nodeVerRes.ExitCode -and $nodeVerRes.ExitCode -eq 0) {
+      Add-PassResult ("Detected Node.js runtime: " + ($nodeVerRes.Output -join ""))
+    } else {
+      Add-FailResult ("node -v failed with exit code $($nodeVerRes.ExitCode).")
+    }
   }
-}
 
-if (-not $hasLocalTsx) {
-  Add-FailResult "Missing local dependency 'tsx' (package.json requires tsx ^4.23.15); offline unit tests could not run. $installHint"
-} elseif (Get-Command npx -ErrorAction SilentlyContinue) {
-  $offlineTests = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--test", "src\domain\stagingPreflightLogic.test.ts", "src\domain\domainLogic.test.ts")
-  if ($offlineTests.ExitCode -eq 0) {
-    Add-PassResult "Offline unit tests (stagingPreflightLogic + domainLogic) passed."
+  $installHint = if (Test-Path -LiteralPath "bun.lock") {
+    "Install local dependencies first with 'bun install --frozen-lockfile' (this repo uses bun.lock) or 'npm install' (including devDependencies; npm ci requires a package-lock.json)."
   } else {
-    Add-FailResult ("Offline unit tests failed: " + (($offlineTests.Output | Select-Object -Last 10) -join " | "))
+    "Install local dependencies first with 'npm install' (including devDependencies)."
   }
-}
 
-if (-not $hasLocalTsc) {
-  Add-FailResult "Missing local devDependency 'typescript' (provides 'tsc' for npm run lint; package.json requires typescript ^7.0.2). $installHint"
-} elseif (Get-Command npm -ErrorAction SilentlyContinue) {
-  $lintRes = Invoke-NativeSafe -FilePath "npm" -ArgumentList @("run", "lint")
-  if ($lintRes.ExitCode -eq 0) {
-    Add-PassResult "npm run lint (tsc --noEmit) passed."
-  } else {
-    Add-FailResult ("npm run lint failed: " + (($lintRes.Output | Select-Object -Last 10) -join " | "))
+  # Self-test: Verify dependency resolver recognizes manifest + direct Node entrypoints WITHOUT .bin shims,
+  # invokes entrypoints directly via node, and fails closed on missing entrypoints, malformed JSON, or bad versions.
+  $bunShimTestRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("samgrove_dep_test_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+  try {
+    $tsxMockDir = Join-Path $bunShimTestRoot "node_modules\tsx\dist"
+    $tscMockDir = Join-Path $bunShimTestRoot "node_modules\typescript\bin"
+    [void](New-Item -Path $tsxMockDir -ItemType Directory -Force)
+    [void](New-Item -Path $tscMockDir -ItemType Directory -Force)
+
+    Set-Content -LiteralPath (Join-Path $bunShimTestRoot "node_modules\tsx\package.json") -Value '{"name":"tsx","version":"4.23.15","bin":"./dist/cli.mjs"}' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $tsxMockDir "cli.mjs") -Value "console.log('MOCK_TSX_OK');" -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $bunShimTestRoot "node_modules\typescript\package.json") -Value '{"name":"typescript","version":"7.0.2","bin":{"tsc":"./bin/tsc"}}' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $tscMockDir "tsc") -Value "console.log('MOCK_TSC_OK');" -Encoding Ascii
+
+    $mockTsxRes = Resolve-LocalNodePackage -RootDir $bunShimTestRoot -PackageName "tsx" -EntrypointRelativePath "node_modules\tsx\dist\cli.mjs" -DeclaredRange "^4.23.15"
+    $mockTscRes = Resolve-LocalNodePackage -RootDir $bunShimTestRoot -PackageName "typescript" -EntrypointRelativePath "node_modules\typescript\bin\tsc" -DeclaredRange "^7.0.2"
+    if (-not $mockTsxRes.Valid -or -not $mockTscRes.Valid) {
+      throw "No-.bin-shim resolution failed: tsx='$($mockTsxRes.Reason)', tsc='$($mockTscRes.Reason)'"
+    }
+    if ($hasNode) {
+      $mockTsxRun = Invoke-NativeSafe -FilePath "node" -ArgumentList @($mockTsxRes.EntrypointPath)
+      $mockTscRun = Invoke-NativeSafe -FilePath "node" -ArgumentList @($mockTscRes.EntrypointPath)
+      if ($mockTsxRun.ExitCode -ne 0 -or $mockTscRun.ExitCode -ne 0 -or (($mockTsxRun.Output -join "") -ne "MOCK_TSX_OK") -or (($mockTscRun.Output -join "") -ne "MOCK_TSC_OK")) {
+        throw "Direct Node invocation on mock no-.bin entrypoints failed."
+      }
+    }
+
+    # Fail-closed check: missing entrypoint even when package.json exists
+    Remove-Item -LiteralPath (Join-Path $tsxMockDir "cli.mjs") -Force
+    $missingEntryRes = Resolve-LocalNodePackage -RootDir $bunShimTestRoot -PackageName "tsx" -EntrypointRelativePath "node_modules\tsx\dist\cli.mjs" -DeclaredRange "^4.23.15"
+    if ($missingEntryRes.Valid) {
+      throw "Resolver accepted package with missing executable entrypoint."
+    }
+
+    # Fail-closed check: malformed package.json
+    Set-Content -LiteralPath (Join-Path $bunShimTestRoot "node_modules\tsx\package.json") -Value '{ invalid json' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $tsxMockDir "cli.mjs") -Value "console.log('ok');" -Encoding Ascii
+    $badJsonRes = Resolve-LocalNodePackage -RootDir $bunShimTestRoot -PackageName "tsx" -EntrypointRelativePath "node_modules\tsx\dist\cli.mjs" -DeclaredRange "^4.23.15"
+    if ($badJsonRes.Valid) {
+      throw "Resolver accepted malformed package.json."
+    }
+
+    # Fail-closed check: version outside declared caret range
+    Set-Content -LiteralPath (Join-Path $bunShimTestRoot "node_modules\tsx\package.json") -Value '{"name":"tsx","version":"3.9.0","bin":"./dist/cli.mjs"}' -Encoding Ascii
+    $badVerRes = Resolve-LocalNodePackage -RootDir $bunShimTestRoot -PackageName "tsx" -EntrypointRelativePath "node_modules\tsx\dist\cli.mjs" -DeclaredRange "^4.23.15"
+    if ($badVerRes.Valid) {
+      throw "Resolver accepted incompatible package version 3.9.0 for ^4.23.15."
+    }
+
+    Add-PassResult "Offline no-.bin-shim dependency resolver self-test (valid entrypoints, direct node execution, missing entrypoint, malformed JSON, version mismatch) passed."
+  } catch {
+    Add-FailResult ("Offline no-.bin-shim dependency self-test failed: " + $_.Exception.Message)
+  } finally {
+    if (Test-Path -LiteralPath $bunShimTestRoot) {
+      Remove-Item -LiteralPath $bunShimTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  $declaredTsxRange = $null
+  $declaredTscRange = $null
+  try {
+    $rootPkg = (Get-Content -LiteralPath "package.json" -Raw -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+    $depsObj = Get-JsonProp -Object $rootPkg -Name "dependencies"
+    $devDepsObj = Get-JsonProp -Object $rootPkg -Name "devDependencies"
+    $declaredTsxRange = [string](Get-JsonProp -Object $depsObj -Name "tsx")
+    $declaredTscRange = [string](Get-JsonProp -Object $devDepsObj -Name "typescript")
+    if ([string]::IsNullOrWhiteSpace($declaredTsxRange) -or [string]::IsNullOrWhiteSpace($declaredTscRange)) {
+      throw "Missing tsx or typescript version range in package.json."
+    }
+  } catch {
+    Add-FailResult ("Failed reading package.json dependency declarations: " + $_.Exception.Message)
+  }
+
+  if ($hasNode) {
+    $mjsCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @("--check", "scripts\staging-rls-provision.mjs")
+    if ($null -ne $mjsCheck.ExitCode -and $mjsCheck.ExitCode -eq 0) {
+      Add-PassResult "node --check scripts\staging-rls-provision.mjs succeeded."
+    } else {
+      Add-FailResult ("node --check failed (exit $($mjsCheck.ExitCode)): " + ($mjsCheck.Output -join " | "))
+    }
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($declaredTsxRange)) {
+    $tsxPkg = Resolve-LocalNodePackage -RootDir "." -PackageName "tsx" -EntrypointRelativePath "node_modules\tsx\dist\cli.mjs" -DeclaredRange $declaredTsxRange
+    if (-not $tsxPkg.Valid) {
+      Add-FailResult "Local dependency 'tsx' validation failed ($($tsxPkg.Reason)). $installHint"
+    } elseif (-not $hasNode) {
+      Add-FailResult "Cannot run tsx unit tests directly because 'node' is not on PATH."
+    } else {
+      Add-PassResult "Verified local package $($tsxPkg.Reason) (declared $declaredTsxRange, no .bin shim required)."
+      $offlineTests = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxPkg.EntrypointPath, "--test", "src\domain\stagingPreflightLogic.test.ts", "src\domain\domainLogic.test.ts")
+      if ($null -ne $offlineTests.ExitCode -and $offlineTests.ExitCode -eq 0) {
+        Add-PassResult "Direct Node unit tests (node node_modules\tsx\dist\cli.mjs --test src\domain\stagingPreflightLogic.test.ts src\domain\domainLogic.test.ts) passed."
+      } else {
+        Add-FailResult ("Direct Node unit tests failed (exit $($offlineTests.ExitCode)): " + (($offlineTests.Output | Select-Object -Last 10) -join " | "))
+      }
+    }
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($declaredTscRange)) {
+    $tscPkg = Resolve-LocalNodePackage -RootDir "." -PackageName "typescript" -EntrypointRelativePath "node_modules\typescript\bin\tsc" -DeclaredRange $declaredTscRange
+    if (-not $tscPkg.Valid) {
+      Add-FailResult "Local devDependency 'typescript' validation failed ($($tscPkg.Reason)). $installHint"
+    } elseif (-not $hasNode) {
+      Add-FailResult "Cannot run TypeScript check directly because 'node' is not on PATH."
+    } else {
+      Add-PassResult "Verified local package $($tscPkg.Reason) (declared $declaredTscRange, no .bin shim required)."
+      $lintRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tscPkg.EntrypointPath, "--noEmit")
+      if ($null -ne $lintRes.ExitCode -and $lintRes.ExitCode -eq 0) {
+        Add-PassResult "Direct Node TypeScript check (node node_modules\typescript\bin\tsc --noEmit) passed."
+      } else {
+        Add-FailResult ("Direct Node TypeScript check failed (exit $($lintRes.ExitCode)): " + (($lintRes.Output | Select-Object -Last 10) -join " | "))
+      }
+    }
   }
 }
 
