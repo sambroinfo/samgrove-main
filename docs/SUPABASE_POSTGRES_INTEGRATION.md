@@ -65,7 +65,7 @@ The PostgreSQL adversarial integration test no longer activates merely because `
 - `SAMGROVE_RLS_TEST_DATABASE_URL`
 - `SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH`
 
-Use a dedicated disposable/rehearsal database, not the production Supabase project. The ordinary `npm test` suite should remain offline with respect to Supabase unless the explicit opt-in variables are set.
+The owner-bootstrap and licensing E2E database tests also require `SAMGROVE_RUN_APP_DB_TESTS=true`, plus a dedicated test `DATABASE_RUNTIME_URL` and `DATABASE_SSL_CA_PATH`. They are skipped by default, even if an admin `DATABASE_URL` or legacy `SQL_*` settings are present. Use a dedicated disposable/rehearsal database, not the production Supabase project. The ordinary `npm test` suite should remain offline with respect to Supabase unless the explicit opt-in variables are set.
 
 ## Migration and rollout gate
 
