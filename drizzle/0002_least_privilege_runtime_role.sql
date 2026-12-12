@@ -1,15 +1,50 @@
--- SAMGROVE Least-Privilege Runtime Database Role Migration (Hardened v2)
+-- SAMGROVE Supabase Runtime & SECURITY DEFINER Ownership Migration
 --
--- Remediation summary:
---   1. Dedicated runtime role `samgrove_app_runtime`: NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION.
---   2. Explicitly revokes broad built-in roles (pg_read_all_data, pg_write_all_data, pg_monitor).
---   3. Revokes TEMP privilege on the database from PUBLIC & samgrove_app_runtime to block pg_temp object shadowing.
---   4. Revokes direct INSERT/UPDATE/DELETE on `public.users` from samgrove_app_runtime (user sync executes
---      exclusively via HMAC-verified SECURITY DEFINER `samgrove_security.sync_authenticated_user`).
---   5. Grants EXECUTE ONLY on public-facing `samgrove_security` entry points (`authorize_tx_context`,
---      `sync_authenticated_user`, `current_mode`, `current_tenant_id`, `current_user_uid`), keeping
---      `signing_secrets`, `tx_contexts`, `used_nonces`, and internal HMAC helpers completely inaccessible.
+-- Preconditions:
+--   - Run only on the fresh SAMGROVE Supabase project.
+--   - Execute as the Supabase postgres migration role.
+--   - 0000_baseline_schema.sql and 0001_rls_policies.sql must already be applied.
+--
+-- Security model:
+--   - samgrove_app_runtime is the only normal application login (NOBYPASSRLS).
+--   - samgrove_security_owner is a NOLOGIN BYPASSRLS owner used only by narrowly
+--     scoped SECURITY DEFINER functions. It receives no login credential.
+--   - Supabase Data API roles receive no access to the SAMGROVE public schema.
+--   - The runtime password is provisioned out-of-band; never put it in migration SQL.
 
+DO $$
+BEGIN
+  IF current_user <> 'postgres' THEN
+    RAISE EXCEPTION 'SAMGROVE Supabase role migration must run as the postgres migration role';
+  END IF;
+END $$;
+
+-- Dedicated function owner. BYPASSRLS is required only because the gatekeeper
+-- must verify live identity/membership rows while those tables FORCE RLS.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'samgrove_security_owner') THEN
+    CREATE ROLE samgrove_security_owner
+      NOLOGIN
+      NOSUPERUSER
+      NOCREATEDB
+      NOCREATEROLE
+      INHERIT
+      BYPASSRLS
+      NOREPLICATION;
+  ELSE
+    ALTER ROLE samgrove_security_owner
+      NOLOGIN
+      NOSUPERUSER
+      NOCREATEDB
+      NOCREATEROLE
+      INHERIT
+      BYPASSRLS
+      NOREPLICATION;
+  END IF;
+END $$;
+
+-- Dedicated application login. Do not set or rotate its password in committed SQL.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'samgrove_app_runtime') THEN
@@ -18,77 +53,148 @@ BEGIN
       NOSUPERUSER
       NOCREATEDB
       NOCREATEROLE
+      NOINHERIT
       NOBYPASSRLS
-      NOREPLICATION;
+      NOREPLICATION
+      CONNECTION LIMIT 20;
   ELSE
     ALTER ROLE samgrove_app_runtime
+      LOGIN
       NOSUPERUSER
       NOCREATEDB
       NOCREATEROLE
+      NOINHERIT
       NOBYPASSRLS
-      NOREPLICATION;
+      NOREPLICATION
+      CONNECTION LIMIT 20;
   END IF;
 END $$;
 
--- Ensure broad predefined read/write-all roles are NEVER attached to runtime role
+-- Remove unexpected elevated role memberships if present.
 DO $$
+DECLARE
+  v_role text;
 BEGIN
-  REVOKE pg_read_all_data FROM samgrove_app_runtime;
-EXCEPTION WHEN insufficient_privilege OR undefined_object THEN NULL; END $$;
+  FOREACH v_role IN ARRAY ARRAY[
+    'pg_read_all_data',
+    'pg_write_all_data',
+    'pg_monitor',
+    'service_role',
+    'samgrove_security_owner'
+  ] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+      EXECUTE format('REVOKE %I FROM samgrove_app_runtime', v_role);
+    END IF;
+  END LOOP;
+END $$;
 
-DO $$
-BEGIN
-  REVOKE pg_write_all_data FROM samgrove_app_runtime;
-EXCEPTION WHEN insufficient_privilege OR undefined_object THEN NULL; END $$;
+-- Make runtime query resolution deterministic and keep pg_temp behind public.
+ALTER ROLE samgrove_app_runtime
+  SET search_path = pg_catalog, public, pg_temp;
+ALTER ROLE samgrove_app_runtime SET row_security = on;
+ALTER ROLE samgrove_app_runtime SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE samgrove_app_runtime SET lock_timeout = '5s';
 
-DO $$
-BEGIN
-  REVOKE pg_monitor FROM samgrove_app_runtime;
-EXCEPTION WHEN insufficient_privilege OR undefined_object THEN NULL; END $$;
+-- Supabase Data API is not used by the current Express + Firebase architecture.
+-- Revoke both schema access and object privileges as defense in depth.
+REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated, service_role, samgrove_app_runtime;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated, service_role, samgrove_app_runtime;
 
--- Block TEMP table creation on the database so runtime role cannot create pg_temp shadow objects
-DO $$
-BEGIN
-  EXECUTE format('REVOKE TEMP ON DATABASE %I FROM PUBLIC', current_database());
-  EXECUTE format('REVOKE TEMP ON DATABASE %I FROM samgrove_app_runtime', current_database());
-EXCEPTION WHEN insufficient_privilege THEN NULL; END $$;
-
--- Schema & table DML grants on public (no CREATE, no TRUNCATE, no REFERENCES, no TRIGGER)
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO samgrove_app_runtime;
-
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM samgrove_app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO samgrove_app_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO samgrove_app_runtime;
 
--- Protect public.users from direct privilege-column writes (is_platform_owner) by runtime role
+-- Users are synchronized only through the signed SECURITY DEFINER entry point.
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.users FROM samgrove_app_runtime;
 GRANT SELECT ON TABLE public.users TO samgrove_app_runtime;
 
--- Protect RBAC reference tables from runtime mutations
+-- RBAC reference data is mutable only by the platform's controlled bootstrap/admin path.
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.roles FROM samgrove_app_runtime;
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.permissions FROM samgrove_app_runtime;
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.role_permissions FROM samgrove_app_runtime;
+GRANT SELECT ON TABLE public.roles, public.permissions, public.role_permissions TO samgrove_app_runtime;
 
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM samgrove_app_runtime;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO samgrove_app_runtime;
-
--- Grant narrow EXECUTE-only access on samgrove_security verified entry points
-REVOKE ALL ON SCHEMA samgrove_security FROM PUBLIC;
-GRANT USAGE ON SCHEMA samgrove_security TO samgrove_app_runtime;
-
-REVOKE ALL ON ALL TABLES IN SCHEMA samgrove_security FROM samgrove_app_runtime;
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA samgrove_security FROM PUBLIC, samgrove_app_runtime;
-
-GRANT EXECUTE ON FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text) TO samgrove_app_runtime;
-GRANT EXECUTE ON FUNCTION samgrove_security.sync_authenticated_user(text, text, text, boolean, bigint, text, text) TO samgrove_app_runtime;
-GRANT EXECUTE ON FUNCTION samgrove_security.current_mode() TO samgrove_app_runtime;
-GRANT EXECUTE ON FUNCTION samgrove_security.current_tenant_id() TO samgrove_app_runtime;
-GRANT EXECUTE ON FUNCTION samgrove_security.current_user_uid() TO samgrove_app_runtime;
-GRANT EXECUTE ON FUNCTION samgrove_security._in_gatekeeper(text) TO samgrove_app_runtime;
-
--- Ensure future tables/sequences created by migration owner (ai_studio_admin) automatically grant DML only
-ALTER DEFAULT PRIVILEGES FOR ROLE ai_studio_admin IN SCHEMA public
+-- Runtime privileges for future application tables created by the migration owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO samgrove_app_runtime;
-
-ALTER DEFAULT PRIVILEGES FOR ROLE ai_studio_admin IN SCHEMA public
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO samgrove_app_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated, service_role;
+
+-- Keep the private security schema unavailable to Supabase API roles.
+REVOKE ALL ON SCHEMA samgrove_security FROM PUBLIC, anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA samgrove_security TO samgrove_app_runtime, samgrove_security_owner;
+REVOKE ALL ON ALL TABLES IN SCHEMA samgrove_security
+  FROM PUBLIC, anon, authenticated, service_role, samgrove_app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA samgrove_security
+  TO samgrove_security_owner;
+
+-- The SECURITY DEFINER owner has only the database-truth reads and user-sync writes it needs.
+GRANT USAGE ON SCHEMA public TO samgrove_security_owner;
+GRANT SELECT ON TABLE public.users, public.tenants, public.tenant_memberships, public.roles
+  TO samgrove_security_owner;
+GRANT INSERT, UPDATE ON TABLE public.users TO samgrove_security_owner;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA samgrove_security
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO samgrove_security_owner;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA samgrove_security
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated, service_role;
+
+-- Transfer all SECURITY DEFINER functions away from the broad postgres role.
+-- Temporary CREATE is required by PostgreSQL for ownership transfer.
+GRANT CREATE ON SCHEMA samgrove_security TO samgrove_security_owner;
+GRANT samgrove_security_owner TO postgres;
+
+ALTER FUNCTION samgrove_security._hmac_sha256_hex(text, text)
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security._constant_time_eq(text, text)
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text)
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security.sync_authenticated_user(text, text, text, boolean, bigint, text, text)
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security.current_mode()
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security.current_tenant_id()
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security.current_user_uid()
+  OWNER TO samgrove_security_owner;
+ALTER FUNCTION samgrove_security._in_gatekeeper(text)
+  OWNER TO samgrove_security_owner;
+
+REVOKE CREATE ON SCHEMA samgrove_security FROM samgrove_security_owner;
+
+-- Revoke default PUBLIC/API/runtime execution, then grant only the exact RLS entry points.
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA samgrove_security
+  FROM PUBLIC, anon, authenticated, service_role, samgrove_app_runtime;
+
+GRANT EXECUTE ON FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text)
+  TO samgrove_app_runtime;
+GRANT EXECUTE ON FUNCTION samgrove_security.sync_authenticated_user(text, text, text, boolean, bigint, text, text)
+  TO samgrove_app_runtime;
+GRANT EXECUTE ON FUNCTION samgrove_security.current_mode()
+  TO samgrove_app_runtime;
+GRANT EXECUTE ON FUNCTION samgrove_security.current_tenant_id()
+  TO samgrove_app_runtime;
+GRANT EXECUTE ON FUNCTION samgrove_security.current_user_uid()
+  TO samgrove_app_runtime;
+-- Policies call this transaction-bound boolean guard; it reveals no private table data.
+GRANT EXECUTE ON FUNCTION samgrove_security._in_gatekeeper(text)
+  TO samgrove_app_runtime;
+
+-- Future functions created by either owner must not become PUBLIC callable by default.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA samgrove_security
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE samgrove_security_owner IN SCHEMA samgrove_security
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
+-- Runtime password provisioning is deliberately out-of-band:
+--   1. Connect to Supabase with the postgres admin identity over TLS.
+--   2. Run psql's interactive: \\password samgrove_app_runtime
+--   3. Store the generated password only in DATABASE_RUNTIME_URL / deployment secrets.
