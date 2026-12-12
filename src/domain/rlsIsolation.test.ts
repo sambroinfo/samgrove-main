@@ -9,6 +9,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Client } from 'pg';
 import * as schema from '../db/schema.ts';
+import { loadSupabasePgConnection } from '../db/connectionConfig.ts';
 import {
   resolvePgLocalSettings,
   resolveSignedTxContextParams,
@@ -186,11 +187,20 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
     assert.match(rlsDown, new RegExp(`'${tbl}'`));
   }
 
+  assert.match(baseline, /REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role/);
   assert.match(roleSql, /CREATE ROLE samgrove_app_runtime/);
   assert.match(roleSql, /NOBYPASSRLS/);
-  assert.match(roleSql, /REVOKE pg_read_all_data FROM samgrove_app_runtime/);
-  assert.match(roleSql, /REVOKE TEMP ON DATABASE/);
-  assert.match(roleSql, /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.users FROM samgrove_app_runtime/);
+  assert.match(roleSql, /CREATE ROLE samgrove_security_owner/);
+  assert.match(roleSql, /BYPASSRLS/);
+  assert.match(roleSql, /ALTER FUNCTION samgrove_security\\.authorize_tx_context[\\s\\S]*OWNER TO samgrove_security_owner/);
+  assert.match(roleSql, /ALTER ROLE samgrove_app_runtime\\s+SET search_path = pg_catalog, public, pg_temp/);
+  assert.match(roleSql, /REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role/);
+  assert.match(roleSql, /REVOKE INSERT, UPDATE, DELETE ON TABLE public\\.users FROM samgrove_app_runtime/);
+  assert.match(roleSql, /GRANT EXECUTE ON FUNCTION samgrove_security\\.authorize_tx_context/);
+  assert.doesNotMatch(roleSql, /ai_studio_admin/);
+  assert.match(rlsSql, /CREATE TABLE IF NOT EXISTS samgrove_security\\.used_nonces/);
+  assert.doesNotMatch(rlsSql, /CREATE UNLOGGED TABLE IF NOT EXISTS samgrove_security\\.used_nonces/);
+  assert.match(roleDown, /ALTER ROLE samgrove_app_runtime NOLOGIN/);
   assert.match(roleDown, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM samgrove_app_runtime/);
 });
 
@@ -198,20 +208,26 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
 // 3. Real PostgreSQL 18.6 Adversarial Tests (GUC Spoofing, Signed Context, 27-Table Isolation)
 // -----------------------------------------------------------------------------
 
-const hasDbEnv = Boolean(
-  process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME
-);
+const hasDbEnv =
+  process.env.SAMGROVE_RUN_POSTGRES_INTEGRATION === 'true' &&
+  Boolean(
+    process.env.SAMGROVE_RLS_TEST_DATABASE_URL &&
+    process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH
+  );
 
 test(
-  'Real PostgreSQL 18.6 Adversarial Security Review: GUC spoofing blocked, HMAC+DB-truth enforced, all 27 tables isolated',
-  { skip: hasDbEnv ? false : 'Cloud SQL environment variables not configured' },
+  'Opt-in PostgreSQL adversarial security review: GUC spoofing blocked, HMAC+DB-truth enforced, all 27 tables isolated',
+  { skip: hasDbEnv ? false : 'Set SAMGROVE_RUN_POSTGRES_INTEGRATION=true plus a dedicated test database URL and CA path to opt in' },
   async (t) => {
+    const testConnection = loadSupabasePgConnection(
+      process.env.SAMGROVE_RLS_TEST_DATABASE_URL!,
+      process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!
+    );
     const tempClient = new Client({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
+      connectionString: testConnection.connectionString,
+      ssl: testConnection.ssl,
       connectionTimeoutMillis: 15000,
+      application_name: 'samgrove-rls-isolated-integration-test',
     });
     await tempClient.connect();
     const tempDb = drizzle(tempClient, { schema }) as unknown as SchemaDatabase;
