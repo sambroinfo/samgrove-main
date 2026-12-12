@@ -6,6 +6,12 @@ import http from 'node:http';
 import express from 'express';
 import { eq, inArray } from 'drizzle-orm';
 import { roles, tenantMemberships, tenants, users } from '../db/schema.ts';
+import {
+  isEligibleForOwnerBootstrap,
+  normalizeAuthEmail,
+  resolveOwnerBootstrapFlag,
+} from './ownerBootstrap.ts';
+
 let db: typeof import('../db/index.ts').db;
 let pool: typeof import('../db/index.ts').pool;
 let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
@@ -14,12 +20,6 @@ let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformS
 const hasAppDbTest =
   process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
   Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
-
-import {
-  isEligibleForOwnerBootstrap,
-  normalizeAuthEmail,
-  resolveOwnerBootstrapFlag,
-} from './ownerBootstrap.ts';
 
 // -----------------------------------------------------------------------------
 // 1. Pure Unit Tests for Owner Bootstrap & Normalization Rules
