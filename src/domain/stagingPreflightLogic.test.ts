@@ -380,6 +380,7 @@ test('Isolated .env* parser handles quotes, escapes, inline comments, duplicates
 
 test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, and doc parity invariants hold', () => {
   const psScripts = [
+    'scripts/StagingRls.Common.ps1',
     'scripts/Test-StagingRlsPreflight.ps1',
     'scripts/Invoke-StagingRlsRehearsal.ps1',
     'scripts/Verify-StagingRlsReadiness.ps1',
@@ -427,7 +428,10 @@ test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, 
 
   const rehearsalSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/Invoke-StagingRlsRehearsal.ps1'), 'utf8');
   assert.match(rehearsalSrc, /\$proxyCmd\.Source/);
-  assert.match(rehearsalSrc, /function Invoke-NativeSafe/);
+  const commonSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/StagingRls.Common.ps1'), 'utf8');
+  assert.match(commonSrc, /function Invoke-NativeSafe/);
+  assert.match(preflightSrc, /StagingRls\\.Common\\.ps1/);
+  assert.match(rehearsalSrc, /StagingRls\\.Common\\.ps1/);
   assert.match(rehearsalSrc, /\$tsxCli\s*=\s*Join-Path[^\r\n]*node_modules\\tsx\\dist\\cli\.mjs/);
   assert.match(rehearsalSrc, /-FilePath\s+"node"\s+-ArgumentList\s+@\(\$tsxCli,\s*"-"\)/);
   assert.equal(/--no-install[",\s]+tsx/.test(rehearsalSrc), false, "Rehearsal must not depend on npx tsx shims");
