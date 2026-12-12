@@ -301,7 +301,7 @@ try {
   # 1. Local Prerequisites, Clean Git Tree & Port Check (Check 11)
   # ===========================================================================
   Write-Host "`n=== Check 11: Local Windows PowerShell 5.1 Tools, Dependencies, Git & Port ===" -ForegroundColor Cyan
-  foreach ($tool in @("node", "npm", "npx", "psql", "gcloud", "git")) {
+  foreach ($tool in @("node", "npm", "psql", "gcloud", "git")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
       throw "PREFLIGHT BLOCKED: Required tool '$tool' not found on PATH."
     }
@@ -318,11 +318,15 @@ try {
 
   $depCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", "['pg','drizzle-orm','express','zod','tsx'].forEach((m)=>require.resolve(m)); console.log('NPM_DEPS_OK');")
   if ($depCheck.ExitCode -ne 0) {
-    throw "PREFLIGHT BLOCKED: Required npm packages missing (run 'npm ci' first)."
+    throw "PREFLIGHT BLOCKED: Required local packages are missing; run 'bun install --frozen-lockfile' from the repository root."
   }
 
-  $tsxVer = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--version")
-  if ($tsxVer.ExitCode -ne 0) { throw "PREFLIGHT BLOCKED: 'npx --no-install tsx --version' failed." }
+  $tsxCli = Join-Path (Get-Location).Path "node_modules\tsx\dist\cli.mjs"
+  if (-not (Test-Path -LiteralPath $tsxCli -PathType Leaf)) {
+    throw "PREFLIGHT BLOCKED: Local TSX entry point node_modules\tsx\dist\cli.mjs is missing. Run 'bun install --frozen-lockfile' first."
+  }
+  $tsxVer = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "--version")
+  if ($tsxVer.ExitCode -ne 0) { throw "PREFLIGHT BLOCKED: Direct Node execution of the local TSX entry point failed." }
 
   Write-Host ("  node: {0} | npm: {1} | psql: {2}" -f ($nodeVer.Output -join ""), ($npmVer.Output -join ""), ($psqlVer.Output -join ""))
 

@@ -147,7 +147,7 @@ function Invoke-StagingTsxScript {
     $env:PLATFORM_OWNER_EMAIL = $OwnerEmail
   }
   try {
-    $tsxRes = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "-") -StdinText $ScriptText
+    $tsxRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "-") -StdinText $ScriptText
     $tsxRes.Output | ForEach-Object { Write-Host $_ }
     if ($tsxRes.ExitCode -ne 0) {
       throw $FailureMessage
@@ -171,14 +171,18 @@ if (Test-Path "Env:SAMGROVE_RLS_ENFORCED") {
   }
 }
 
-foreach ($tool in @("node", "npm", "npx", "psql", "gcloud")) {
+foreach ($tool in @("node", "npm", "psql", "gcloud")) {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
     throw "ABORT: Required tool '$tool' not found on PATH."
   }
 }
-$tsxCheck = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--version")
+$tsxCli = Join-Path (Get-Location).Path "node_modules\tsx\dist\cli.mjs"
+if (-not (Test-Path -LiteralPath $tsxCli -PathType Leaf)) {
+  throw "ABORT: Local TSX entry point node_modules\tsx\dist\cli.mjs is missing; run 'bun install --frozen-lockfile' first."
+}
+$tsxCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "--version")
 if ($tsxCheck.ExitCode -ne 0) {
-  throw "ABORT: 'npx --no-install tsx --version' failed (run 'npm ci' first)."
+  throw "ABORT: Direct Node execution of the local TSX entry point failed."
 }
 $proxyExe = Resolve-CloudSqlProxyExecutable -AbortPrefix "ABORT"
 Assert-LoopbackPortAvailable -Port $Port -AbortPrefix "ABORT"

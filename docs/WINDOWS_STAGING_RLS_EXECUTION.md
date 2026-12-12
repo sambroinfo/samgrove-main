@@ -27,7 +27,7 @@ Do not collapse these stages together:
 
 Before starting Stage 1 or Stage 2, confirm:
 - **OS & Shell:** Windows 10/11 running **Windows PowerShell 5.1** (`powershell.exe`, `PSEdition = Desktop`).
-- **Local Binaries on `PATH`:** `node` (v20+), `npm`, `npx`, `psql` (PostgreSQL client tools), `gcloud`, `git`, and `cloud-sql-proxy.exe` (on `PATH` or repository root).
+- **Local Binaries on `PATH`:** `node` (v20+), `npm`, `psql` (PostgreSQL client tools), `gcloud`, `git`, and `cloud-sql-proxy.exe` (on `PATH` or repository root).
 - **Dependencies Installed:** Install full local dependencies (including `devDependencies` such as `typescript` for `tsc` and `tsx@^4.23.15`) using `bun install --frozen-lockfile` (matching `bun.lock`) or `npm install` (this repository uses `bun.lock` rather than `package-lock.json`, so `npm ci` will not run without generating a lockfile; if using `npm install`, ensure `git status --short` stays clean with zero untracked `package-lock.json`, `.env*`, or temp artifacts before preflight).
 - **GCP & Database Authority (Stages 2 & 4 only):** Active `gcloud auth application-default login` with read access (`cloudsql.instances.get`, `logging.sinks.list`) on the non-production project, plus `ai_studio_admin` credentials (`rolcreatedb = true`, `rolcreaterole = true`) on an **isolated non-production** Cloud SQL instance.
 
@@ -116,7 +116,7 @@ if (Get-Module -Name PSReadLine) {
 node -v
 npm -v
 node -e "['pg','drizzle-orm','express','zod','tsx'].forEach((m)=>require.resolve(m)); console.log('NPM_DEPS_OK');"
-npx --no-install tsx --version
+node .\node_modules\tsx\dist\cli.mjs --version
 
 $psqlCmd = Get-Command psql -ErrorAction SilentlyContinue
 if (-not $psqlCmd) {
@@ -545,7 +545,7 @@ import { pool } from './src/db/index.ts';
   console.log('STAGING_SEED_OK');
   await pool.end();
 })();
-'@ | & npx --no-install tsx -
+'@ | & node .\node_modules\tsx\dist\cli.mjs -
     if ($LASTEXITCODE -ne 0) { throw "Initial platform seed failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
@@ -724,7 +724,7 @@ function signProof(mode: string, tenantId: string, userUid: string, issuedAt: nu
     await pool.end();
   }
 })();
-'@ | & npx --no-install tsx -
+'@ | & node .\node_modules\tsx\dist\cli.mjs -
     if ($LASTEXITCODE -ne 0) { throw "Check 4c/4d failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
@@ -909,7 +909,7 @@ import { softwareReleases } from './src/db/schema.ts';
     await pool.end();
   }
 })();
-'@ | & npx --no-install tsx -
+'@ | & node .\node_modules\tsx\dist\cli.mjs -
     if ($LASTEXITCODE -ne 0) { throw "Check 7 E2E smoke test failed." }
   } finally {
     Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET, Env:PLATFORM_OWNER_EMAIL -ErrorAction SilentlyContinue

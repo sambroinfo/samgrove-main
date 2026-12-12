@@ -526,37 +526,37 @@ if ($null -eq $preflightAst -or $null -eq $commonAst) {
 
         # 3. Direct, -DiscardOutput, stderr unsuppressed, exit 0
         $r3 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript) -DiscardOutput
-        if ($r3.ExitCode -ne 0 -or $r3.Output.Count -ne 0) { throw "Invoke-NativeSafe case 3 (direct discard output) failed." }
+        if ($r3.ExitCode -ne 0 -or @($r3.Output).Count -ne 0) { throw "Invoke-NativeSafe case 3 (direct discard output) failed." }
         $assertions.Add("Invoke-NativeSafe direct discard output")
 
         # 4. Direct, -DiscardOutput -SuppressStderr (ADC token leak guard), exit 0
         $r4 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $tokenProbe) -SuppressStderr -DiscardOutput
-        if ($r4.ExitCode -ne 0 -or $r4.Output.Count -ne 0) { throw "Invoke-NativeSafe case 4 (ADC token discard) failed." }
+        if ($r4.ExitCode -ne 0 -or @($r4.Output).Count -ne 0) { throw "Invoke-NativeSafe case 4 (ADC token discard) failed." }
         $assertions.Add("Invoke-NativeSafe ADC token discard")
 
         # 5. Piped stdin, captured, stderr unsuppressed, exit 0
-        $r5 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_pipe"
+        $r5 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--", "--read-stdin") -StdinText "hello_pipe"
         if ($r5.ExitCode -ne 0 -or (($r5.Output -join "|") -notmatch 'OUT:hello_pipe')) { throw "Invoke-NativeSafe case 5 (piped capture) failed." }
         $assertions.Add("Invoke-NativeSafe piped capture")
 
         # 6. Piped stdin, captured, -SuppressStderr, exit 0
-        $r6 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_sup" -SuppressStderr
+        $r6 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--", "--read-stdin") -StdinText "hello_sup" -SuppressStderr
         if ($r6.ExitCode -ne 0 -or (($r6.Output -join "|") -ne 'OUT:hello_sup')) { throw "Invoke-NativeSafe case 6 (piped suppress stderr) failed." }
         $assertions.Add("Invoke-NativeSafe piped suppress stderr")
 
         # 7. Piped stdin, -DiscardOutput, stderr unsuppressed, exit 0
-        $r7 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin") -StdinText "hello_disc" -DiscardOutput
-        if ($r7.ExitCode -ne 0 -or $r7.Output.Count -ne 0) { throw "Invoke-NativeSafe case 7 (piped discard output) failed." }
+        $r7 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--", "--read-stdin") -StdinText "hello_disc" -DiscardOutput
+        if ($r7.ExitCode -ne 0 -or @($r7.Output).Count -ne 0) { throw "Invoke-NativeSafe case 7 (piped discard output) failed." }
         $assertions.Add("Invoke-NativeSafe piped discard output")
 
         # 8. Piped stdin, -DiscardOutput -SuppressStderr, non-zero exit 7
-        $r8 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--read-stdin", "--code", "7") -StdinText "hello_err" -SuppressStderr -DiscardOutput
-        if ($r8.ExitCode -ne 7 -or $r8.Output.Count -ne 0) { throw "Invoke-NativeSafe case 8 (piped discard nonzero exit) failed." }
+        $r8 = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--", "--read-stdin", "--code", "7") -StdinText "hello_err" -SuppressStderr -DiscardOutput
+        if ($r8.ExitCode -ne 7 -or @($r8.Output).Count -ne 0) { throw "Invoke-NativeSafe case 8 (piped discard nonzero exit) failed." }
         $assertions.Add("Invoke-NativeSafe piped discard nonzero exit")
 
         # 9. $ErrorActionPreference restoration under both Stop and SilentlyContinue + exception path
         $ErrorActionPreference = "Stop"
-        $null = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--code", "3") -SuppressStderr -DiscardOutput
+        $null = Invoke-NativeSafe -FilePath "node" -ArgumentList @("-e", $probeScript, "--", "--code", "3") -SuppressStderr -DiscardOutput
         if ($ErrorActionPreference -ne "Stop") { throw "Invoke-NativeSafe failed restoring ErrorActionPreference=Stop." }
         $ErrorActionPreference = "SilentlyContinue"
         try { $null = Invoke-NativeSafe -FilePath "nonexistent_samgrove_cmd_xyz" } catch { }
