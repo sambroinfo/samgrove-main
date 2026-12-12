@@ -215,7 +215,7 @@ try {
   }
 
   # ===========================================================================
-  # 2. Sensitive Environment & .env* Inspection (Check 10 — Never Print Values)
+  # 2. Sensitive Environment & .env* Inspection (Check 10 - Never Print Values)
   # ===========================================================================
   Write-Host "`n=== Check 10: Sensitive Environment & .env* Inspection (Names & Reasons Only) ===" -ForegroundColor Cyan
 
@@ -734,7 +734,7 @@ ORDER BY name;
     Write-Host "Do NOT run migrations or rehearsal without explicit verification of every manual item above and explicit authorization." -ForegroundColor Yellow
     exit 2
   } else {
-    Write-Host "`nDECISION: OPERATOR PREFLIGHT INCOMPLETE — EXTERNAL LOGGING & ROLE VERIFICATION STILL REQUIRED." -ForegroundColor Yellow
+    Write-Host "`nDECISION: OPERATOR PREFLIGHT INCOMPLETE - EXTERNAL LOGGING & ROLE VERIFICATION STILL REQUIRED." -ForegroundColor Yellow
     exit 2
   }
 } finally {
