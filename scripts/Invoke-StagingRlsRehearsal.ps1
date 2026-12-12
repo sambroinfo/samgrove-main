@@ -52,6 +52,8 @@ if (-not (Test-Path "scripts\staging-rls-provision.mjs")) {
   throw "ABORT: Missing helper script scripts\staging-rls-provision.mjs."
 }
 
+. ".\scripts\StagingRls.Common.ps1"
+
 # UTF-8 without BOM for piped stdin to psql.exe / node / tsx
 $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -66,47 +68,6 @@ if (Get-Module -Name PSReadLine) {
   }
 }
 
-function Invoke-NativeSafe {
-  param(
-    [Parameter(Mandatory = $true)][string]$FilePath,
-    [Parameter()][string[]]$ArgumentList = @(),
-    [Parameter()][string]$StdinText = $null,
-    [switch]$SuppressStderr,
-    [switch]$DiscardOutput
-  )
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    if ($null -ne $StdinText) {
-      if ($DiscardOutput) {
-        if ($SuppressStderr) { $StdinText | & $FilePath @ArgumentList 2>$null | Out-Null }
-        else { $StdinText | & $FilePath @ArgumentList | Out-Null }
-        $rawOut = @()
-      } elseif ($SuppressStderr) {
-        $rawOut = @($StdinText | & $FilePath @ArgumentList 2>$null)
-      } else {
-        $rawOut = @($StdinText | & $FilePath @ArgumentList)
-      }
-    } else {
-      if ($DiscardOutput) {
-        if ($SuppressStderr) { & $FilePath @ArgumentList 2>$null | Out-Null }
-        else { & $FilePath @ArgumentList | Out-Null }
-        $rawOut = @()
-      } elseif ($SuppressStderr) {
-        $rawOut = @(& $FilePath @ArgumentList 2>$null)
-      } else {
-        $rawOut = @(& $FilePath @ArgumentList)
-      }
-    }
-    $exitCode = $LASTEXITCODE
-    return @{
-      ExitCode = $exitCode
-      Output   = @($rawOut | Where-Object { $null -ne $_ })
-    }
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-}
 
 function Set-PgPasswordFromSecureString {
   param([Parameter(Mandatory = $true)][System.Security.SecureString]$SecureValue)
