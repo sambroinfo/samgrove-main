@@ -95,6 +95,7 @@ $requiredFiles = @(
   "drizzle\0002_least_privilege_runtime_role.sql",
   "drizzle\rollback\0001_rls_policies_down.sql",
   "drizzle\rollback\0002_least_privilege_runtime_role_down.sql",
+  "scripts\StagingRls.Common.ps1",
   "scripts\Test-StagingRlsPreflight.ps1",
   "scripts\Invoke-StagingRlsRehearsal.ps1",
   "scripts\staging-rls-provision.mjs",
