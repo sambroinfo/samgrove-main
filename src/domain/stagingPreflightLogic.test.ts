@@ -430,8 +430,8 @@ test('Static PowerShell 5.1 encoding, syntax, read-only SQL, lifecycle cleanup, 
   assert.match(rehearsalSrc, /\$proxyCmd\.Source/);
   const commonSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/StagingRls.Common.ps1'), 'utf8');
   assert.match(commonSrc, /function Invoke-NativeSafe/);
-  assert.match(preflightSrc, /StagingRls\.Common\\.ps1/);
-  assert.match(rehearsalSrc, /StagingRls\.Common\\.ps1/);
+  assert.match(preflightSrc, /StagingRls\.Common\.ps1/);
+  assert.match(rehearsalSrc, /StagingRls\.Common\.ps1/);
   assert.match(rehearsalSrc, /\$tsxCli\s*=\s*Join-Path[^\r\n]*node_modules\\tsx\\dist\\cli\.mjs/);
   assert.match(rehearsalSrc, /-FilePath\s+"node"\s+-ArgumentList\s+@\(\$tsxCli,\s*"-"\)/);
   assert.equal(/--no-install[",\s]+tsx/.test(rehearsalSrc), false, "Rehearsal must not depend on npx tsx shims");
