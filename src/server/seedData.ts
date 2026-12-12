@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
-import { withTenantDb, type WithTenantDbOptions } from '../db/index.ts';
+import { withTenantDb, type WithTenantDbOptions } from '../db/tenantDb.ts';
 import {
   companyBranches,
   companyLicenses,
