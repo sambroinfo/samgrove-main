@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { and, eq, or } from 'drizzle-orm';
-import { getDb } from '../db/index.ts';
+import { getDb } from '../db/tenantDb.ts';
 import {
   auditLogs,
   companyLicenses,
