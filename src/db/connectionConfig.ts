@@ -108,6 +108,12 @@ export function buildRuntimePoolConfig(
 
   if (runtimeUrl) {
     const connection = loadSupabasePgConnection(runtimeUrl, env.DATABASE_SSL_CA_PATH, cwd);
+    const runtimeUser = connection.user.toLowerCase();
+    if (runtimeUser !== 'samgrove_app_runtime' && !runtimeUser.startsWith('samgrove_app_runtime.')) {
+      throw new Error(
+        'DATABASE_RUNTIME_URL must authenticate as samgrove_app_runtime (append the project ref to the username when using Supavisor).'
+      );
+    }
     return {
       connectionString: connection.connectionString,
       ssl: connection.ssl,
@@ -159,6 +165,12 @@ export function buildDrizzleDbCredentials(
 
   if (migrationUrl) {
     const connection = loadSupabasePgConnection(migrationUrl, env.DATABASE_SSL_CA_PATH, cwd);
+    const migrationUser = connection.user.toLowerCase();
+    if (migrationUser !== 'postgres' && !migrationUser.startsWith('postgres.')) {
+      throw new Error(
+        'DATABASE_MIGRATION_URL must authenticate as the Supabase postgres migration role.'
+      );
+    }
     return {
       host: connection.host,
       port: connection.port,
