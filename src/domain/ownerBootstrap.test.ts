@@ -19,7 +19,7 @@ let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformS
 
 const hasAppDbTest =
   process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
-  Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
+  Boolean(process.env.SAMGROVE_APP_TEST_DATABASE_URL && process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH);
 
 // -----------------------------------------------------------------------------
 // 1. Pure Unit Tests for Owner Bootstrap & Normalization Rules
@@ -174,15 +174,26 @@ async function callApi(
 before(async () => {
   if (!hasAppDbTest) return;
 
-  const [databaseModule, routesModule, seedModule] = await Promise.all([
-    import('../db/index.ts'),
-    import('../server/routes.ts'),
-    import('../server/seedData.ts'),
-  ]);
-  db = databaseModule.db;
-  pool = databaseModule.pool;
-  createApiRouter = routesModule.createApiRouter;
-  ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+  const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
+  const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+  try {
+    process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_APP_TEST_DATABASE_URL!;
+    process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH!;
+    const [databaseModule, routesModule, seedModule] = await Promise.all([
+      import('../db/index.ts'),
+      import('../server/routes.ts'),
+      import('../server/seedData.ts'),
+    ]);
+    db = databaseModule.db;
+    pool = databaseModule.pool;
+    createApiRouter = routesModule.createApiRouter;
+    ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+  } finally {
+    if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
+    else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
+    if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
+    else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+  }
 
   await ensurePlatformSeeded();
   state.prevOwnerEmail = process.env.PLATFORM_OWNER_EMAIL;
@@ -231,7 +242,7 @@ after(async () => {
   await pool.end();
 });
 
-test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with a dedicated test DATABASE_RUNTIME_URL and CA path' : false }, async () => {
+test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with SAMGROVE_APP_TEST_DATABASE_URL and SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH for a disposable database' : false }, async () => {
   const runId = crypto.randomBytes(4).toString('hex');
 
   // 1 & 2 & 3. Empty owners table + no PLATFORM_OWNER_EMAIL -> arbitrary first user MUST NOT become owner
