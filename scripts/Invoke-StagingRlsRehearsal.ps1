@@ -52,36 +52,17 @@ if (-not (Test-Path "scripts\staging-rls-provision.mjs")) {
   throw "ABORT: Missing helper script scripts\staging-rls-provision.mjs."
 }
 
-. ".\scripts\StagingRls.Common.ps1"
-
 # UTF-8 without BOM for piped stdin to psql.exe / node / tsx
 $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
-# Disable persistent PSReadLine disk history for this session
-if (Get-Module -Name PSReadLine) {
-  $psrlCmd = Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue
-  if ($psrlCmd -and $psrlCmd.Parameters.ContainsKey("HistorySaveStyle")) {
-    Set-PSReadLineOption -HistorySaveStyle SaveNothing
-  } else {
-    Write-Warning "Older PSReadLine detected; avoid pasting literal secrets into interactive prompts."
-  }
+$commonHelperPath = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { Join-Path $PSScriptRoot "StagingRls.Common.ps1" } else { Join-Path (Get-Location).Path "scripts\StagingRls.Common.ps1" }
+if (-not (Test-Path -LiteralPath $commonHelperPath -PathType Leaf)) {
+  throw "ABORT: Missing shared helper '$commonHelperPath'."
 }
+. $commonHelperPath
 
-
-function Set-PgPasswordFromSecureString {
-  param([Parameter(Mandatory = $true)][System.Security.SecureString]$SecureValue)
-  $bstr = [IntPtr]::Zero
-  try {
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureValue)
-    $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-  } finally {
-    if ($bstr -ne [IntPtr]::Zero) {
-      [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-      $bstr = [IntPtr]::Zero
-    }
-  }
-}
+Disable-StagingRlsPsReadLineHistory
 
 function Assert-LoopbackTarget {
   if ($env:PGHOST -ne "127.0.0.1" -and $env:PGHOST -ne "localhost") {
@@ -127,6 +108,55 @@ function Invoke-NegativePsqlCheck {
   }
 }
 
+function Invoke-StagingProvisionAction {
+  param(
+    [Parameter(Mandatory = $true)][string]$Action,
+    [Parameter(Mandatory = $true)][string]$FailureMessage
+  )
+  $env:SQL_HOST = $env:PGHOST
+  $env:SQL_PORT = $env:PGPORT
+  $env:SQL_DB_NAME = "samgrove_rls_staging"
+  $env:SQL_USER = "ai_studio_admin"
+  $env:SQL_PASSWORD = $env:PGPASSWORD
+  try {
+    $provRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("scripts/staging-rls-provision.mjs", $Action)
+    $provRes.Output | ForEach-Object { Write-Host $_ }
+    if ($provRes.ExitCode -ne 0) {
+      throw $FailureMessage
+    }
+  } finally {
+    Remove-Item Env:SQL_HOST, Env:SQL_PORT, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD -ErrorAction SilentlyContinue
+  }
+}
+
+function Invoke-StagingTsxScript {
+  param(
+    [Parameter(Mandatory = $true)][string]$ScriptText,
+    [Parameter(Mandatory = $true)][string]$SqlUser,
+    [Parameter(Mandatory = $true)][string]$SqlPassword,
+    [Parameter(Mandatory = $true)][string]$FailureMessage,
+    [Parameter()][string]$OwnerEmail = $null
+  )
+  $env:SQL_HOST = $env:PGHOST
+  $env:SQL_DB_NAME = "samgrove_rls_staging"
+  $env:SQL_USER = $SqlUser
+  $env:SQL_PASSWORD = $SqlPassword
+  $env:SAMGROVE_RLS_ENFORCED = "true"
+  $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
+  if (-not [string]::IsNullOrWhiteSpace($OwnerEmail)) {
+    $env:PLATFORM_OWNER_EMAIL = $OwnerEmail
+  }
+  try {
+    $tsxRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "-") -StdinText $ScriptText
+    $tsxRes.Output | ForEach-Object { Write-Host $_ }
+    if ($tsxRes.ExitCode -ne 0) {
+      throw $FailureMessage
+    }
+  } finally {
+    Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET, Env:PLATFORM_OWNER_EMAIL -ErrorAction SilentlyContinue
+  }
+}
+
 # Pre-flight non-production instance name check & tool verification
 $connParts = $InstanceConnectionName -split ':'
 if ($connParts[0] -match '(^|-)(prod|production)($|-)' -or $connParts[2] -match '(^|-)(prod|production)($|-)') {
@@ -154,44 +184,12 @@ $tsxCheck = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "--versi
 if ($tsxCheck.ExitCode -ne 0) {
   throw "ABORT: Direct Node execution of the local TSX entry point failed."
 }
-$proxyCmd = Get-Command cloud-sql-proxy, cloud-sql-proxy.exe, cloud_sql_proxy.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-$proxyExe = if ($proxyCmd) {
-  $proxyCmd.Source
-} elseif (Test-Path ".\cloud-sql-proxy.exe") {
-  (Resolve-Path ".\cloud-sql-proxy.exe").Path
-} else {
-  throw "ABORT: cloud-sql-proxy.exe not found on PATH or in repository root."
-}
-
-if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-  $existingListener = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
-  if ($existingListener.Count -gt 0) {
-    throw "ABORT: Local port $Port is already listening (PID $($existingListener[0].OwningProcess)). Stop the local listener or choose a different -Port."
-  }
-} else {
-  $activeListeners = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $Port })
-  if ($activeListeners.Count -gt 0) {
-    throw "ABORT: Loopback port $Port is already listening. Stop the local listener or choose a different -Port."
-  }
-}
+$proxyExe = Resolve-CloudSqlProxyExecutable -AbortPrefix "ABORT"
+Assert-LoopbackPortAvailable -Port $Port -AbortPrefix "ABORT"
 
 # Capture original PG* variables so finally restores user environment accurately
 $trackedOriginalEnvVars = @("PGHOST", "PGPORT", "PGPASSWORD")
-$originalEnvState = @{}
-foreach ($varName in $trackedOriginalEnvVars) {
-  $envItemPath = "Env:$varName"
-  if (Test-Path $envItemPath) {
-    $originalEnvState[$varName] = @{
-      Existed = $true
-      Value   = (Get-Item -Path $envItemPath).Value
-    }
-  } else {
-    $originalEnvState[$varName] = @{
-      Existed = $false
-      Value   = $null
-    }
-  }
-}
+$originalEnvState = Save-TrackedEnvState -VarNames $trackedOriginalEnvVars
 
 # Global lifecycle tracking variables for outer try/finally
 $proxyProc = $null
@@ -205,48 +203,16 @@ try {
   # ---------------------------------------------------------------------------
   # 1. Verify gcloud ADC and launch isolated loopback Cloud SQL Auth Proxy
   # ---------------------------------------------------------------------------
-  $adcCheck = Invoke-NativeSafe -FilePath "gcloud" -ArgumentList @("auth", "application-default", "print-access-token") -SuppressStderr -DiscardOutput
-  if ($adcCheck.ExitCode -ne 0) {
-    throw "ABORT: Google Cloud ADC token missing or expired. Run 'gcloud auth application-default login' first."
-  }
-
-  $runSuffix = "{0}_{1}" -f $PID, ([guid]::NewGuid().ToString("N").Substring(0, 8))
-  $tempRoot = if ([string]::IsNullOrWhiteSpace($env:TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:TEMP }
-  $proxyOutLog = Join-Path $tempRoot "samgrove_proxy_out_${runSuffix}.log"
-  $proxyErrLog = Join-Path $tempRoot "samgrove_proxy_err_${runSuffix}.log"
-  $tempFiles.Add($proxyOutLog)
-  $tempFiles.Add($proxyErrLog)
-
-  Write-Host "Starting loopback-only Cloud SQL Auth Proxy on 127.0.0.1:$Port..." -ForegroundColor Cyan
-  $proxyProc = Start-Process -FilePath $proxyExe `
-    -ArgumentList @($InstanceConnectionName, "--address", "127.0.0.1", "--port", "$Port") `
-    -RedirectStandardOutput $proxyOutLog `
-    -RedirectStandardError $proxyErrLog `
-    -PassThru `
-    -NoNewWindow
-
-  $proxyReady = $false
-  for ($attempt = 0; $attempt -lt 50; $attempt++) {
-    $proxyProc.Refresh()
-    if ($proxyProc.HasExited) {
-      throw "ABORT: cloud-sql-proxy exited early with code $($proxyProc.ExitCode)."
-    }
-    $tcp = $null
-    try {
-      $tcp = New-Object System.Net.Sockets.TcpClient
-      $tcp.Connect("127.0.0.1", $Port)
-      $proxyReady = $true
-      break
-    } catch {
-      Start-Sleep -Milliseconds 300
-    } finally {
-      if ($tcp) { $tcp.Dispose() }
-    }
-  }
-  if (-not $proxyReady) {
-    throw "ABORT: Timed out waiting for Cloud SQL Auth Proxy on 127.0.0.1:$Port."
-  }
-  Write-Host "Cloud SQL Auth Proxy ready (PID $($proxyProc.Id))." -ForegroundColor Green
+  Assert-GcloudAdcReady -AbortPrefix "ABORT"
+  $proxyLaunch = Start-LoopbackCloudSqlProxy `
+    -ProxyExe $proxyExe `
+    -InstanceConnectionName $InstanceConnectionName `
+    -Port $Port `
+    -LogPrefix "samgrove_proxy" `
+    -TempFiles $tempFiles `
+    -AbortPrefix "ABORT"
+  $proxyProc = $proxyLaunch.Process
+  $proxyErrLog = $proxyLaunch.ErrLog
 
   # ---------------------------------------------------------------------------
   # 2. Capture ai_studio_admin password securely & inspect server logging flags
@@ -270,36 +236,7 @@ WHERE rolname IN ('ai_studio_admin', 'ai_studio_app_user', 'samgrove_app_runtime
   if ($adminConnRes.ExitCode -ne 0) { throw "Admin connectivity verification failed." }
 
   Write-Host "Inspecting Cloud SQL logging, audit, and query-statistics configuration..." -ForegroundColor Cyan
-  $sqlLoggingFlags = @'
-SELECT name || '=' || setting
-FROM pg_settings
-WHERE name IN (
-  'log_statement',
-  'log_min_duration_statement',
-  'log_min_duration_sample',
-  'log_statement_sample_rate',
-  'log_min_error_statement',
-  'log_error_verbosity',
-  'log_parameter_max_length',
-  'log_parameter_max_length_on_error',
-  'cloudsql.enable_pgaudit',
-  'pgaudit.log',
-  'pgaudit.log_parameter',
-  'pgaudit.log_statement_once',
-  'pg_stat_statements.track',
-  'pg_stat_statements.track_utility',
-  'password_encryption'
-)
-ORDER BY name;
-'@
-  $flagsRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-A", "-t", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlLoggingFlags
-  if ($flagsRes.ExitCode -ne 0) { throw "Failed to inspect server pg_settings logging flags." }
-
-  $flagsRes.Output | ForEach-Object { Write-Host "  $_" }
-  $flagMap = @{}
-  foreach ($line in $flagsRes.Output) {
-    if ("$line" -match '^([^=]+)=(.*)$') { $flagMap[$Matches[1]] = $Matches[2].Trim() }
-  }
+  $flagMap = Get-PostgresLoggingFlagMap -ErrorMessage "Failed to inspect server pg_settings logging flags."
 
   $riskyLogging = @()
   if (-not $flagMap.ContainsKey('log_statement')) {
@@ -406,27 +343,9 @@ SELECT current_database() AS db_name,
   Invoke-StagingSqlFile -SqlRelativePath "drizzle\0001_rls_policies.sql"
 
   # 5.3 Seed HMAC signing secret via parameterized Node pg ($1)
-  $env:SQL_HOST = $env:PGHOST
-  $env:SQL_PORT = $env:PGPORT
-  $env:SQL_DB_NAME = "samgrove_rls_staging"
-  $env:SQL_USER = "ai_studio_admin"
-  $env:SQL_PASSWORD = $env:PGPASSWORD
-  try {
-    $seedHmacRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("scripts/staging-rls-provision.mjs", "seed-hmac-secret")
-    $seedHmacRes.Output | ForEach-Object { Write-Host $_ }
-    if ($seedHmacRes.ExitCode -ne 0) { throw "Parameterized HMAC secret seeding failed." }
-  } finally {
-    Remove-Item Env:SQL_HOST, Env:SQL_PORT, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD -ErrorAction SilentlyContinue
-  }
+  Invoke-StagingProvisionAction -Action "seed-hmac-secret" -FailureMessage "Parameterized HMAC secret seeding failed."
 
   # 5.4 Initial platform seed
-  $env:SQL_HOST = $env:PGHOST
-  $env:SQL_DB_NAME = "samgrove_rls_staging"
-  $env:SQL_USER = "ai_studio_admin"
-  $env:SQL_PASSWORD = $env:PGPASSWORD
-  $env:SAMGROVE_RLS_ENFORCED = "true"
-  $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
-  try {
   $seedTsx = @'
 import assert from 'node:assert/strict';
 import { ensurePlatformSeeded } from './src/server/seedData.ts';
@@ -440,27 +359,11 @@ import { pool } from './src/db/index.ts';
   await pool.end();
 })();
 '@
-    $seedRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "-") -StdinText $seedTsx
-    $seedRes.Output | ForEach-Object { Write-Host $_ }
-    if ($seedRes.ExitCode -ne 0) { throw "Initial platform seed failed." }
-  } finally {
-    Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
-  }
+  Invoke-StagingTsxScript -ScriptText $seedTsx -SqlUser "ai_studio_admin" -SqlPassword $env:PGPASSWORD -FailureMessage "Initial platform seed failed."
 
   # 5.5 Apply 0002 runtime role migration & set SCRAM-SHA-256 verifier (no plaintext in SQL)
   Invoke-StagingSqlFile -SqlRelativePath "drizzle\0002_least_privilege_runtime_role.sql"
-  $env:SQL_HOST = $env:PGHOST
-  $env:SQL_PORT = $env:PGPORT
-  $env:SQL_DB_NAME = "samgrove_rls_staging"
-  $env:SQL_USER = "ai_studio_admin"
-  $env:SQL_PASSWORD = $env:PGPASSWORD
-  try {
-    $scramRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @("scripts/staging-rls-provision.mjs", "set-runtime-scram-password")
-    $scramRes.Output | ForEach-Object { Write-Host $_ }
-    if ($scramRes.ExitCode -ne 0) { throw "Setting SCRAM-SHA-256 verifier for samgrove_app_runtime failed." }
-  } finally {
-    Remove-Item Env:SQL_HOST, Env:SQL_PORT, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD -ErrorAction SilentlyContinue
-  }
+  Invoke-StagingProvisionAction -Action "set-runtime-scram-password" -FailureMessage "Setting SCRAM-SHA-256 verifier for samgrove_app_runtime failed."
 
   # ---------------------------------------------------------------------------
   # 6. Direct Runtime-Role Verification Suite AS samgrove_app_runtime (Checks 1-8)
@@ -544,14 +447,7 @@ ROLLBACK;
 '@
 
   # Check 4c & 4d
-  $env:SQL_HOST = $env:PGHOST
-  $env:SQL_DB_NAME = "samgrove_rls_staging"
-  $env:SQL_USER = "samgrove_app_runtime"
-  $env:SQL_PASSWORD = $env:STAGING_RUNTIME_PASSWORD
-  $env:SAMGROVE_RLS_ENFORCED = "true"
-  $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
-  try {
-    $check4cdTsx = @'
+  $check4cdTsx = @'
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { pool } from './src/db/index.ts';
@@ -602,12 +498,7 @@ function signProof(mode: string, tenantId: string, userUid: string, issuedAt: nu
   }
 })();
 '@
-    $check4cdRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "-") -StdinText $check4cdTsx
-    $check4cdRes.Output | ForEach-Object { Write-Host $_ }
-    if ($check4cdRes.ExitCode -ne 0) { throw "Check 4c/4d failed." }
-  } finally {
-    Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET -ErrorAction SilentlyContinue
-  }
+  Invoke-StagingTsxScript -ScriptText $check4cdTsx -SqlUser "samgrove_app_runtime" -SqlPassword $env:STAGING_RUNTIME_PASSWORD -FailureMessage "Check 4c/4d failed."
 
   # Check 5
   @(
@@ -634,14 +525,6 @@ ROLLBACK;
   if ($check6Res.ExitCode -ne 0) { throw "Check 6 failed." }
 
   # Check 7 -- Persistent End-to-End Application Smoke Test
-  $env:SQL_HOST = $env:PGHOST
-  $env:SQL_DB_NAME = "samgrove_rls_staging"
-  $env:SQL_USER = "samgrove_app_runtime"
-  $env:SQL_PASSWORD = $env:STAGING_RUNTIME_PASSWORD
-  $env:SAMGROVE_RLS_ENFORCED = "true"
-  $env:SAMGROVE_RLS_CONTEXT_SECRET = $env:STAGING_RLS_SECRET
-  $env:PLATFORM_OWNER_EMAIL = $PlatformOwnerEmail
-  try {
   $smokeTsx = @'
 import assert from 'node:assert/strict';
 import express from 'express';
@@ -780,12 +663,7 @@ import { softwareReleases } from './src/db/schema.ts';
   }
 })();
 '@
-    $smokeRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "-") -StdinText $smokeTsx
-    $smokeRes.Output | ForEach-Object { Write-Host $_ }
-    if ($smokeRes.ExitCode -ne 0) { throw "Check 7 E2E smoke test failed." }
-  } finally {
-    Remove-Item Env:SQL_HOST, Env:SQL_DB_NAME, Env:SQL_USER, Env:SQL_PASSWORD, Env:SAMGROVE_RLS_ENFORCED, Env:SAMGROVE_RLS_CONTEXT_SECRET, Env:PLATFORM_OWNER_EMAIL -ErrorAction SilentlyContinue
-  }
+  Invoke-StagingTsxScript -ScriptText $smokeTsx -SqlUser "samgrove_app_runtime" -SqlPassword $env:STAGING_RUNTIME_PASSWORD -FailureMessage "Check 7 E2E smoke test failed." -OwnerEmail $PlatformOwnerEmail
 
   # Check 8
   $sqlCheck8 = @'
@@ -857,23 +735,7 @@ DROP DATABASE IF EXISTS samgrove_rls_staging;
     }
   }
 
-  # 1. Restore pre-existing PG* environment variables and clear rehearsal/staging variables
-  foreach ($varName in $trackedOriginalEnvVars) {
-    try {
-      if ($originalEnvState.ContainsKey($varName)) {
-        $orig = $originalEnvState[$varName]
-        if ($orig.Existed) {
-          Set-Item -Path ("Env:" + $varName) -Value $orig.Value -ErrorAction Stop
-        } elseif (Test-Path ("Env:" + $varName)) {
-          Remove-Item -Path ("Env:" + $varName) -ErrorAction Stop
-        }
-        $orig.Value = $null
-      }
-    } catch {
-      $cleanupFailures.Add("Failed restoring Env:${varName}: $($_.Exception.Message)")
-    }
-  }
-
+  # 1-5. Clear rehearsal-specific variables and invoke shared cleanup lifecycle
   $envVarsToClear = @(
     "STAGING_RLS_SECRET", "STAGING_RUNTIME_PASSWORD",
     "SQL_HOST", "SQL_PORT", "SQL_DB_NAME", "SQL_USER", "SQL_PASSWORD",
@@ -899,51 +761,14 @@ DROP DATABASE IF EXISTS samgrove_rls_staging;
     $cleanupFailures.Add("Failed sweeping staging Env:* variables: $($_.Exception.Message)")
   }
 
-  # 2. Dispose SecureString and sensitive variables
-  try {
-    if ($AdminSecure) {
-      $AdminSecure.Dispose()
-      $AdminSecure = $null
-    }
-  } catch {
-    $cleanupFailures.Add("Failed disposing SecureString `$AdminSecure: $($_.Exception.Message)")
-  }
-
-  # 3. Stop ONLY the cloud-sql-proxy process started by this script
-  if ($proxyProc) {
-    try {
-      $proxyProc.Refresh()
-      if (-not $proxyProc.HasExited) {
-        Stop-Process -Id $proxyProc.Id -Force -ErrorAction Stop
-        if (-not $proxyProc.WaitForExit(5000)) {
-          $cleanupFailures.Add("cloud-sql-proxy PID $($proxyProc.Id) did not exit within 5000ms.")
-        }
-      }
-    } catch {
-      $cleanupFailures.Add("Failed stopping cloud-sql-proxy PID $($proxyProc.Id): $($_.Exception.Message)")
-    }
-  }
-
-  # 4. Delete ONLY temporary files created by this script
-  foreach ($tf in $tempFiles) {
-    if ($tf -and (Test-Path $tf)) {
-      try {
-        Remove-Item -Path $tf -Force -ErrorAction Stop
-        if (Test-Path $tf) {
-          $cleanupFailures.Add("Temporary file still present after deletion: $tf")
-        }
-      } catch {
-        $cleanupFailures.Add("Failed deleting temporary file ${tf}: $($_.Exception.Message)")
-      }
-    }
-  }
-
-  # 5. Clear PowerShell session history
-  try {
-    Clear-History -ErrorAction Stop
-  } catch {
-    $cleanupFailures.Add("Failed clearing PowerShell history: $($_.Exception.Message)")
-  }
+  Invoke-StagingRlsCleanup `
+    -OriginalEnvState $originalEnvState `
+    -TrackedEnvVars $trackedOriginalEnvVars `
+    -AdminSecure $AdminSecure `
+    -ProxyProcess $proxyProc `
+    -TempFiles $tempFiles `
+    -CleanupFailures $cleanupFailures
+  $AdminSecure = $null
 
   # 6. Explicitly surface any cleanup failures without masking an earlier try exception
   if ($cleanupFailures.Count -gt 0) {
