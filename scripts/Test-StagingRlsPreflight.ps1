@@ -59,35 +59,17 @@ if (-not (Test-Path "drizzle\0000_baseline_schema.sql") -or -not (Test-Path "scr
   throw "PREFLIGHT BLOCKED: Run from SAMGROVE repository root (drizzle\0000_baseline_schema.sql not found)."
 }
 
-. ".\scripts\StagingRls.Common.ps1"
-
 # UTF-8 without BOM for piped stdin to psql.exe / node / gcloud
 $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
-# Disable persistent PSReadLine disk history during this session
-if (Get-Module -Name PSReadLine) {
-  $psrlCmd = Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue
-  if ($psrlCmd -and $psrlCmd.Parameters.ContainsKey("HistorySaveStyle")) {
-    Set-PSReadLineOption -HistorySaveStyle SaveNothing
-  } else {
-    Write-Warning "Older PSReadLine detected; avoid pasting secrets into interactive prompts."
-  }
+$commonHelperPath = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { Join-Path $PSScriptRoot "StagingRls.Common.ps1" } else { Join-Path (Get-Location).Path "scripts\StagingRls.Common.ps1" }
+if (-not (Test-Path -LiteralPath $commonHelperPath -PathType Leaf)) {
+  throw "PREFLIGHT BLOCKED: Missing shared helper '$commonHelperPath'."
 }
+. $commonHelperPath
 
-function Get-JsonProp {
-  param(
-    [Parameter()][object]$Object,
-    [Parameter(Mandatory = $true)][string]$Name
-  )
-  if ($null -eq $Object) { return $null }
-  $matched = $Object.PSObject.Properties.Match($Name)
-  if ($null -ne $matched -and $matched.Count -gt 0) {
-    return $matched[0].Value
-  }
-  return $null
-}
-
+Disable-StagingRlsPsReadLineHistory
 
 function Test-StagingRlsEnvEntries {
   param(
@@ -222,37 +204,30 @@ function Test-StagingRlsDotEnvLines {
     $vMalformed = $false
     $vClean = ""
 
-    if ($vRaw.StartsWith('"')) {
+    if ($vRaw.StartsWith('"') -or $vRaw.StartsWith("'")) {
+      $quoteChar = $vRaw[0]
       $escaped = $false
       $closeIdx = -1
-      for ($idx = 1; $idx -lt $vRaw.Length; $idx++) {
-        $ch = $vRaw[$idx]
-        if ($escaped) {
-          $escaped = $false
-          continue
+      if ($quoteChar -eq '"') {
+        for ($idx = 1; $idx -lt $vRaw.Length; $idx++) {
+          $ch = $vRaw[$idx]
+          if ($escaped) {
+            $escaped = $false
+            continue
+          }
+          if ($ch -eq '\') {
+            $escaped = $true
+            continue
+          }
+          if ($ch -eq '"') {
+            $closeIdx = $idx
+            break
+          }
         }
-        if ($ch -eq '\') {
-          $escaped = $true
-          continue
-        }
-        if ($ch -eq '"') {
-          $closeIdx = $idx
-          break
-        }
+      } elseif ($vRaw.Length -ge 2) {
+        $closeIdx = $vRaw.IndexOf("'", 1)
       }
       if ($closeIdx -lt 0 -or $escaped) {
-        $vMalformed = $true
-        $vClean = $vRaw.Substring(1).Trim()
-      } else {
-        $vClean = $vRaw.Substring(1, $closeIdx - 1).Trim()
-        $trailing = $vRaw.Substring($closeIdx + 1).Trim()
-        if (-not [string]::IsNullOrWhiteSpace($trailing) -and -not $trailing.StartsWith("#")) {
-          $vMalformed = $true
-        }
-      }
-    } elseif ($vRaw.StartsWith("'")) {
-      $closeIdx = if ($vRaw.Length -ge 2) { $vRaw.IndexOf("'", 1) } else { -1 }
-      if ($closeIdx -lt 0) {
         $vMalformed = $true
         $vClean = $vRaw.Substring(1).Trim()
       } else {
@@ -310,21 +285,7 @@ function Test-StagingRlsDotEnvLines {
 # Capture Original Environment Variable State (Never Print Original Values)
 # =============================================================================
 $trackedEnvVars = @("PGHOST", "PGPORT", "PGPASSWORD")
-$originalEnvState = @{}
-foreach ($varName in $trackedEnvVars) {
-  $envItemPath = "Env:$varName"
-  if (Test-Path $envItemPath) {
-    $originalEnvState[$varName] = @{
-      Existed = $true
-      Value   = (Get-Item -Path $envItemPath).Value
-    }
-  } else {
-    $originalEnvState[$varName] = @{
-      Existed = $false
-      Value   = $null
-    }
-  }
-}
+$originalEnvState = Save-TrackedEnvState -VarNames $trackedEnvVars
 
 $proxyProc = $null
 $AdminSecure = $null
@@ -369,14 +330,7 @@ try {
 
   Write-Host ("  node: {0} | npm: {1} | psql: {2}" -f ($nodeVer.Output -join ""), ($npmVer.Output -join ""), ($psqlVer.Output -join ""))
 
-  $proxyCmd = Get-Command cloud-sql-proxy, cloud-sql-proxy.exe, cloud_sql_proxy.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-  $proxyExe = if ($proxyCmd) {
-    $proxyCmd.Source
-  } elseif (Test-Path ".\cloud-sql-proxy.exe") {
-    (Resolve-Path ".\cloud-sql-proxy.exe").Path
-  } else {
-    throw "PREFLIGHT BLOCKED: cloud-sql-proxy.exe not found on PATH or repository root."
-  }
+  $proxyExe = Resolve-CloudSqlProxyExecutable -AbortPrefix "PREFLIGHT BLOCKED"
   $proxyVer = Invoke-NativeSafe -FilePath $proxyExe -ArgumentList @("--version")
   if ($proxyVer.ExitCode -ne 0) {
     throw "PREFLIGHT BLOCKED: '$proxyExe --version' failed."
@@ -393,17 +347,7 @@ try {
     throw "PREFLIGHT BLOCKED: Git working tree is not clean. Commit, stash, or remove dirty files first."
   }
 
-  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-    $existingListeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
-    if ($existingListeners.Count -gt 0) {
-      throw "PREFLIGHT BLOCKED: Loopback port $Port is already listening (PID $($existingListeners[0].OwningProcess))."
-    }
-  } else {
-    $activeListeners = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $Port })
-    if ($activeListeners.Count -gt 0) {
-      throw "PREFLIGHT BLOCKED: Loopback port $Port is already listening."
-    }
-  }
+  Assert-LoopbackPortAvailable -Port $Port -AbortPrefix "PREFLIGHT BLOCKED"
 
   # ===========================================================================
   # 2. Sensitive Environment & .env* Inspection (Check 10 - Never Print Values)
@@ -536,49 +480,15 @@ try {
   # ===========================================================================
   # 4. Isolated Loopback Proxy + Read-Only SQL Checks on -d postgres (Checks 4, 6, 7, 8)
   # ===========================================================================
-  # Validate ADC without retaining or displaying the bearer token in PowerShell output.
-  $adcCheck = Invoke-NativeSafe -FilePath "gcloud" -ArgumentList @("auth", "application-default", "print-access-token") -SuppressStderr -DiscardOutput
-  if ($adcCheck.ExitCode -ne 0) {
-    throw "PREFLIGHT BLOCKED: Google Cloud ADC token missing or expired. Run 'gcloud auth application-default login'."
-  }
-
-  $runSuffix = "{0}_{1}" -f $PID, ([guid]::NewGuid().ToString("N").Substring(0, 8))
-  $tempRoot = if ([string]::IsNullOrWhiteSpace($env:TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:TEMP }
-  $proxyOutLog = Join-Path $tempRoot "samgrove_preflight_out_${runSuffix}.log"
-  $proxyErrLog = Join-Path $tempRoot "samgrove_preflight_err_${runSuffix}.log"
-  $tempFiles.Add($proxyOutLog)
-  $tempFiles.Add($proxyErrLog)
-
-  Write-Host "`nStarting isolated loopback Cloud SQL Auth Proxy on 127.0.0.1:$Port..." -ForegroundColor Cyan
-  $proxyArgs = @($InstanceConnectionName, "--address", "127.0.0.1", "--port", "$Port")
-  $proxyProc = Start-Process -FilePath $proxyExe `
-    -ArgumentList $proxyArgs `
-    -RedirectStandardOutput $proxyOutLog `
-    -RedirectStandardError $proxyErrLog `
-    -PassThru -NoNewWindow
-
-  $proxyReady = $false
-  for ($attempt = 0; $attempt -lt 50; $attempt++) {
-    $proxyProc.Refresh()
-    if ($proxyProc.HasExited) {
-      throw "PREFLIGHT BLOCKED: cloud-sql-proxy exited early (code $($proxyProc.ExitCode))."
-    }
-    $tcp = $null
-    try {
-      $tcp = New-Object System.Net.Sockets.TcpClient
-      $tcp.Connect("127.0.0.1", $Port)
-      $proxyReady = $true
-      break
-    } catch {
-      Start-Sleep -Milliseconds 300
-    } finally {
-      if ($tcp) { $tcp.Dispose() }
-    }
-  }
-  if (-not $proxyReady) {
-    throw "PREFLIGHT BLOCKED: Timed out waiting for Cloud SQL Auth Proxy on 127.0.0.1:$Port."
-  }
-  Write-Host "  Proxy ready (PID $($proxyProc.Id))." -ForegroundColor Green
+  Assert-GcloudAdcReady -AbortPrefix "PREFLIGHT BLOCKED"
+  $proxyLaunch = Start-LoopbackCloudSqlProxy `
+    -ProxyExe $proxyExe `
+    -InstanceConnectionName $InstanceConnectionName `
+    -Port $Port `
+    -LogPrefix "samgrove_preflight" `
+    -TempFiles $tempFiles `
+    -AbortPrefix "PREFLIGHT BLOCKED"
+  $proxyProc = $proxyLaunch.Process
 
   $env:PGHOST = "127.0.0.1"
   $env:PGPORT = "$Port"
@@ -586,17 +496,7 @@ try {
   if ($null -eq $AdminSecure -or $AdminSecure.Length -eq 0) {
     throw "PREFLIGHT BLOCKED: Empty ai_studio_admin password provided."
   }
-
-  $bstr = [IntPtr]::Zero
-  try {
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($AdminSecure)
-    $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-  } finally {
-    if ($bstr -ne [IntPtr]::Zero) {
-      [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-      $bstr = [IntPtr]::Zero
-    }
-  }
+  Set-PgPasswordFromSecureString -SecureValue $AdminSecure
 
   # Check 8: ai_studio_admin & cluster role flags
   Write-Host "`n=== Check 8: Role Privilege Flags (Read-Only -d postgres) ===" -ForegroundColor Cyan
@@ -710,38 +610,7 @@ SELECT
 
   # Check 4: Comprehensive PostgreSQL & Cloud Logging Observability Gate (8 Distinct Layers)
   Write-Host "`n=== Check 4: Eight-Layer PostgreSQL & Cloud Logging Observability Gate ===" -ForegroundColor Cyan
-  $sqlLoggingFlags = @'
-SELECT name || '=' || setting
-FROM pg_settings
-WHERE name IN (
-  'log_statement',
-  'log_min_duration_statement',
-  'log_min_duration_sample',
-  'log_statement_sample_rate',
-  'log_min_error_statement',
-  'log_error_verbosity',
-  'log_parameter_max_length',
-  'log_parameter_max_length_on_error',
-  'cloudsql.enable_pgaudit',
-  'pgaudit.log',
-  'pgaudit.log_parameter',
-  'pgaudit.log_statement_once',
-  'pg_stat_statements.track',
-  'pg_stat_statements.track_utility',
-  'password_encryption'
-)
-ORDER BY name;
-'@
-  $flagsRes = Invoke-NativeSafe -FilePath "psql" -ArgumentList @("-X", "-A", "-t", "-h", $env:PGHOST, "-p", $env:PGPORT, "-U", "ai_studio_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1") -StdinText $sqlLoggingFlags
-  if ($flagsRes.ExitCode -ne 0) {
-    throw "PREFLIGHT BLOCKED: Failed inspecting pg_settings logging flags."
-  }
-  $flagsRes.Output | ForEach-Object { Write-Host "  $_" }
-
-  $flagMap = @{}
-  foreach ($line in $flagsRes.Output) {
-    if ("$line" -match '^([^=]+)=(.*)$') { $flagMap[$Matches[1]] = $Matches[2].Trim() }
-  }
+  $flagMap = Get-PostgresLoggingFlagMap -ErrorMessage "PREFLIGHT BLOCKED: Failed inspecting pg_settings logging flags."
 
   # Layer 1: PostgreSQL server statement logging
   if ($flagMap.ContainsKey('log_statement')) {
@@ -831,70 +700,14 @@ ORDER BY name;
     exit 2
   }
 } finally {
-  # 1. Restore exact pre-existing environment variables (or remove only ones absent before)
-  foreach ($varName in $trackedEnvVars) {
-    try {
-      if ($originalEnvState.ContainsKey($varName)) {
-        $orig = $originalEnvState[$varName]
-        if ($orig.Existed) {
-          Set-Item -Path ("Env:" + $varName) -Value $orig.Value -ErrorAction Stop
-        } else {
-          if (Test-Path ("Env:" + $varName)) {
-            Remove-Item -Path ("Env:" + $varName) -ErrorAction Stop
-          }
-        }
-        $orig.Value = $null
-      }
-    } catch {
-      $cleanupFailures.Add("Failed restoring Env:${varName}: $($_.Exception.Message)")
-    }
-  }
-
-  # 2. Dispose SecureString
-  try {
-    if ($AdminSecure) {
-      $AdminSecure.Dispose()
-      $AdminSecure = $null
-    }
-  } catch {
-    $cleanupFailures.Add("Failed disposing SecureString `$AdminSecure: $($_.Exception.Message)")
-  }
-
-  # 3. Stop ONLY the cloud-sql-proxy PID started by this script
-  if ($proxyProc) {
-    try {
-      $proxyProc.Refresh()
-      if (-not $proxyProc.HasExited) {
-        Stop-Process -Id $proxyProc.Id -Force -ErrorAction Stop
-        if (-not $proxyProc.WaitForExit(5000)) {
-          $cleanupFailures.Add("cloud-sql-proxy PID $($proxyProc.Id) did not exit within 5000ms.")
-        }
-      }
-    } catch {
-      $cleanupFailures.Add("Failed stopping cloud-sql-proxy PID $($proxyProc.Id): $($_.Exception.Message)")
-    }
-  }
-
-  # 4. Delete ONLY temporary files created by this script
-  foreach ($tf in $tempFiles) {
-    if ($tf -and (Test-Path $tf)) {
-      try {
-        Remove-Item -Path $tf -Force -ErrorAction Stop
-        if (Test-Path $tf) {
-          $cleanupFailures.Add("Temporary file still present after deletion: $tf")
-        }
-      } catch {
-        $cleanupFailures.Add("Failed deleting temporary file ${tf}: $($_.Exception.Message)")
-      }
-    }
-  }
-
-  # 5. Clear PowerShell session history
-  try {
-    Clear-History -ErrorAction Stop
-  } catch {
-    $cleanupFailures.Add("Failed clearing PowerShell history: $($_.Exception.Message)")
-  }
+  Invoke-StagingRlsCleanup `
+    -OriginalEnvState $originalEnvState `
+    -TrackedEnvVars $trackedEnvVars `
+    -AdminSecure $AdminSecure `
+    -ProxyProcess $proxyProc `
+    -TempFiles $tempFiles `
+    -CleanupFailures $cleanupFailures
+  $AdminSecure = $null
 
   # 6. Surface cleanup failures without masking any original try exception
   if ($cleanupFailures.Count -gt 0) {
