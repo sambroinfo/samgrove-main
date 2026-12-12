@@ -7,12 +7,21 @@ function Invoke-NativeSafeCapture {
     [Parameter()][string]$StdinText = $null,
     [switch]$SuppressStderr
   )
+
   if ($null -ne $StdinText) {
-    if ($SuppressStderr) { return @($StdinText | & $FilePath @ArgumentList 2>$null) }
-    return @($StdinText | & $FilePath @ArgumentList)
+    if ($SuppressStderr) { $rawOutput = @($StdinText | & $FilePath @ArgumentList 2>$null) }
+    else { $rawOutput = @($StdinText | & $FilePath @ArgumentList) }
+  } elseif ($SuppressStderr) {
+    $rawOutput = @(& $FilePath @ArgumentList 2>$null)
+  } else {
+    $rawOutput = @(& $FilePath @ArgumentList)
   }
-  if ($SuppressStderr) { return @(& $FilePath @ArgumentList 2>$null) }
-  return @(& $FilePath @ArgumentList)
+
+  $nativeExitCode = $LASTEXITCODE
+  return @{
+    ExitCode = $nativeExitCode
+    Output = @($rawOutput | Where-Object { $null -ne $_ })
+  }
 }
 
 function Invoke-NativeSafeDiscard {
@@ -22,13 +31,17 @@ function Invoke-NativeSafeDiscard {
     [Parameter()][string]$StdinText = $null,
     [switch]$SuppressStderr
   )
+
   if ($null -ne $StdinText) {
     if ($SuppressStderr) { $StdinText | & $FilePath @ArgumentList 2>$null | Out-Null }
     else { $StdinText | & $FilePath @ArgumentList | Out-Null }
-    return
+  } elseif ($SuppressStderr) {
+    & $FilePath @ArgumentList 2>$null | Out-Null
+  } else {
+    & $FilePath @ArgumentList | Out-Null
   }
-  if ($SuppressStderr) { & $FilePath @ArgumentList 2>$null | Out-Null; return }
-  & $FilePath @ArgumentList | Out-Null
+
+  return $LASTEXITCODE
 }
 
 function Invoke-NativeSafe {
@@ -39,6 +52,7 @@ function Invoke-NativeSafe {
     [switch]$SuppressStderr,
     [switch]$DiscardOutput
   )
+
   $previousErrorActionPreference = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
@@ -48,13 +62,16 @@ function Invoke-NativeSafe {
       StdinText = $StdinText
       SuppressStderr = $SuppressStderr
     }
+
     if ($DiscardOutput) {
-      Invoke-NativeSafeDiscard @invokeArgs
+      $exitCode = Invoke-NativeSafeDiscard @invokeArgs
       $rawOutput = @()
     } else {
-      $rawOutput = @(Invoke-NativeSafeCapture @invokeArgs)
+      $capture = Invoke-NativeSafeCapture @invokeArgs
+      $exitCode = $capture.ExitCode
+      $rawOutput = @($capture.Output)
     }
-    $exitCode = $LASTEXITCODE
+
     return @{
       ExitCode = $exitCode
       Output = @($rawOutput | Where-Object { $null -ne $_ })
