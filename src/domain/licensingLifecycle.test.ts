@@ -17,16 +17,6 @@ import {
   tenants,
   users,
 } from '../db/schema.ts';
-let db: typeof import('../db/index.ts').db;
-let pool: typeof import('../db/index.ts').pool;
-let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
-let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
-let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
-
-const hasAppDbTest =
-  process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
-  Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
-
 import {
   canAccessLicensingAuthority,
   type AuthenticatedActor,
@@ -42,6 +32,16 @@ import {
   normalizeDomain,
   type LicenseRecordInput,
 } from './licensingRules.ts';
+
+let db: typeof import('../db/index.ts').db;
+let pool: typeof import('../db/index.ts').pool;
+let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
+let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
+let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
+
+const hasAppDbTest =
+  process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
+  Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
 
 // -----------------------------------------------------------------------------
 // 1. Pure Domain Logic Tests (No DB / Network)
