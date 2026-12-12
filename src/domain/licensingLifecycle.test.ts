@@ -6,7 +6,6 @@ import http from 'node:http';
 import express from 'express';
 import { eq, inArray } from 'drizzle-orm';
 import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
-import { db, pool } from '../db/index.ts';
 import {
   auditLogs,
   companyLicenses,
@@ -18,9 +17,16 @@ import {
   tenants,
   users,
 } from '../db/schema.ts';
-import { createApiRouter } from '../server/routes.ts';
-import { ensurePlatformSeeded } from '../server/seedData.ts';
-import { hashLicenseKey } from '../server/licensingSecurity.ts';
+let db: typeof import('../db/index.ts').db;
+let pool: typeof import('../db/index.ts').pool;
+let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
+let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
+let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
+
+const hasAppDbTest =
+  process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
+  Boolean(process.env.DATABASE_RUNTIME_URL && process.env.DATABASE_SSL_CA_PATH);
+
 import {
   canAccessLicensingAuthority,
   type AuthenticatedActor,
@@ -258,6 +264,20 @@ async function apiFetch(
 }
 
 before(async () => {
+  if (!hasAppDbTest) return;
+
+  const [databaseModule, routesModule, seedModule, securityModule] = await Promise.all([
+    import('../db/index.ts'),
+    import('../server/routes.ts'),
+    import('../server/seedData.ts'),
+    import('../server/licensingSecurity.ts'),
+  ]);
+  db = databaseModule.db;
+  pool = databaseModule.pool;
+  createApiRouter = routesModule.createApiRouter;
+  ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+  hashLicenseKey = securityModule.hashLicenseKey;
+
   await ensurePlatformSeeded();
 
   ctx.prevEnv = {
@@ -286,7 +306,7 @@ before(async () => {
   });
   process.env.SAMGROVE_LICENSE_PRIVATE_KEY = privPem;
 
-  // Create deterministic RBAC test users and external tenant in Cloud SQL
+  // Create deterministic RBAC test users and external tenant in the disposable PostgreSQL test database
   const runSuffix = crypto.randomBytes(3).toString('hex');
   const ownerUid = `test-owner-${runSuffix}`;
   const officerUid = `test-officer-${runSuffix}`;
@@ -426,6 +446,7 @@ before(async () => {
 });
 
 after(async () => {
+  if (!hasAppDbTest) return;
   await new Promise<void>((resolve) => {
     if (ctx.server) ctx.server.close(() => resolve());
     else resolve();
@@ -437,7 +458,7 @@ after(async () => {
     else process.env[k] = v;
   }
 
-  // Clean up synthetic test records from Cloud SQL
+  // Clean up synthetic test records from the disposable PostgreSQL test database
   if (ctx.createdLicenseIds.length > 0) {
     await db.delete(companyLicenses).where(inArray(companyLicenses.id, ctx.createdLicenseIds));
   }
@@ -461,7 +482,7 @@ after(async () => {
   await pool.end();
 });
 
-test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', async () => {
+test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with a dedicated test DATABASE_RUNTIME_URL and CA path' : false }, async () => {
   // -------------------------------------------------------------------------
   // 1. Security & RBAC boundaries
   // -------------------------------------------------------------------------
