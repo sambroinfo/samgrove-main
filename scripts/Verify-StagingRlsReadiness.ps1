@@ -77,11 +77,11 @@ Write-Host "`n=== SAMGROVE RLS Staging Readiness Verification (Windows PowerShel
 # -----------------------------------------------------------------------------
 Write-Host "`n[1/7] Checking PowerShell runtime version..." -ForegroundColor Cyan
 $psVer = $PSVersionTable.PSVersion
-$psEdition = if ($PSVersionTable.ContainsKey("PSEdition")) { [string]$PSVersionTable["PSEdition"] } else { "Unknown" }
-if ($psVer.Major -eq 5 -and $psVer.Minor -eq 1 -and $psEdition -eq "Desktop") {
-  Add-PassResult "Running on native Windows PowerShell $($psVer.ToString()) ($psEdition)."
+$detectedEdition = if ($PSVersionTable.ContainsKey("PSEdition")) { [string]$PSVersionTable["PSEdition"] } else { "Unknown" }
+if ($psVer.Major -eq 5 -and $psVer.Minor -eq 1 -and $detectedEdition -eq "Desktop") {
+  Add-PassResult "Running on native Windows PowerShell $($psVer.ToString()) ($detectedEdition)."
 } else {
-  Add-FailResult "Expected Windows PowerShell 5.1 (Desktop), got $($psVer.ToString()) ($psEdition)."
+  Add-FailResult "Expected Windows PowerShell 5.1 (Desktop), got $($psVer.ToString()) ($detectedEdition)."
 }
 
 # -----------------------------------------------------------------------------
