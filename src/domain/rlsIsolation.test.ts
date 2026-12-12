@@ -1489,7 +1489,7 @@ test(
           (err) => extractPgErrorCode(err) === '42501'
         );
 
-        // 3) Empirical PostgreSQL 18.6 verification of seedData.ts runSeed():
+        // 3) Empirical PostgreSQL integration verification of seedData.ts runSeed():
         //    Sync serial sequences after explicit-id fixture inserts, populate via runSeed(),
         //    then run runSeed() a second time and assert ZERO INSERT/UPDATE queries execute.
         await withTenantDb(
@@ -1505,19 +1505,21 @@ test(
           signedDbOptions
         );
 
-        const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
-        const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
-        process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_RLS_TEST_DATABASE_URL!;
-        process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!;
-        let runSeed: typeof import('../server/seedData.ts').runSeed;
-        try {
-          ({ runSeed } = await import('../server/seedData.ts'));
-        } finally {
-          if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
-          else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
-          if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
-          else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
-        }
+        const seedModule = await (async () => {
+          const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
+          const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+          try {
+            process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_RLS_TEST_DATABASE_URL!;
+            process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!;
+            return await import('../server/seedData.ts');
+          } finally {
+            if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
+            else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
+            if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
+            else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+          }
+        })();
+        const { runSeed } = seedModule;
 
         await runSeed(signedDbOptions);
 
