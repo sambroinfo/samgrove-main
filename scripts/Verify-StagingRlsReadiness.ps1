@@ -389,18 +389,16 @@ if ([string]::IsNullOrEmpty($rlsEnvVal)) {
 # 7. Offline Node / TypeScript Verification (Zero PostgreSQL / Cloud Calls)
 # -----------------------------------------------------------------------------
 Write-Host "`n[7/7] Running offline Node syntax, TypeScript lint, and offline unit tests..." -ForegroundColor Cyan
-foreach ($reqTool in @("node", "npm", "npx")) {
+foreach ($reqTool in @("node")) {
   if (-not (Get-Command $reqTool -ErrorAction SilentlyContinue)) {
     Add-FailResult "Required tool '$reqTool' is not on PATH."
   }
 }
 
-$hasLocalTsx = (Test-Path -LiteralPath "node_modules\tsx\package.json") -and (
-  (Test-Path -LiteralPath "node_modules\.bin\tsx.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsx")
-)
-$hasLocalTsc = (Test-Path -LiteralPath "node_modules\typescript\bin\tsc") -and (
-  (Test-Path -LiteralPath "node_modules\.bin\tsc.cmd") -or (Test-Path -LiteralPath "node_modules\.bin\tsc")
-)
+$tsxCli = "node_modules\tsx\dist\cli.mjs"
+$tscCli = "node_modules\typescript\bin\tsc"
+$hasLocalTsx = (Test-Path -LiteralPath "node_modules\tsx\package.json") -and (Test-Path -LiteralPath $tsxCli -PathType Leaf)
+$hasLocalTsc = (Test-Path -LiteralPath "node_modules\typescript\package.json") -and (Test-Path -LiteralPath $tscCli -PathType Leaf)
 $installHint = if (Test-Path -LiteralPath "bun.lock") {
   "Install local dependencies first with 'bun install --frozen-lockfile' (this repo uses bun.lock) or 'npm install' (including devDependencies; npm ci requires a package-lock.json)."
 } else {
@@ -418,8 +416,8 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 
 if (-not $hasLocalTsx) {
   Add-FailResult "Missing local dependency 'tsx' (package.json requires tsx ^4.23.15); offline unit tests could not run. $installHint"
-} elseif (Get-Command npx -ErrorAction SilentlyContinue) {
-  $offlineTests = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--test", "src\domain\stagingPreflightLogic.test.ts", "src\domain\domainLogic.test.ts")
+} elseif (Get-Command node -ErrorAction SilentlyContinue) {
+  $offlineTests = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "--test", "src\domain\stagingPreflightLogic.test.ts", "src\domain\domainLogic.test.ts")
   if ($offlineTests.ExitCode -eq 0) {
     Add-PassResult "Offline unit tests (stagingPreflightLogic + domainLogic) passed."
   } else {
@@ -429,12 +427,12 @@ if (-not $hasLocalTsx) {
 
 if (-not $hasLocalTsc) {
   Add-FailResult "Missing local devDependency 'typescript' (provides 'tsc' for npm run lint; package.json requires typescript ^7.0.2). $installHint"
-} elseif (Get-Command npm -ErrorAction SilentlyContinue) {
-  $lintRes = Invoke-NativeSafe -FilePath "npm" -ArgumentList @("run", "lint")
+} elseif (Get-Command node -ErrorAction SilentlyContinue) {
+  $lintRes = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tscCli, "--noEmit")
   if ($lintRes.ExitCode -eq 0) {
-    Add-PassResult "npm run lint (tsc --noEmit) passed."
+    Add-PassResult "Direct TypeScript compiler (tsc --noEmit) passed."
   } else {
-    Add-FailResult ("npm run lint failed: " + (($lintRes.Output | Select-Object -Last 10) -join " | "))
+    Add-FailResult ("Direct TypeScript compiler failed: " + (($lintRes.Output | Select-Object -Last 10) -join " | "))
   }
 }
 
