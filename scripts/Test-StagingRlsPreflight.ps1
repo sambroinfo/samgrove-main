@@ -91,19 +91,28 @@ function Invoke-NativeSafe {
     [Parameter(Mandatory = $true)][string]$FilePath,
     [Parameter()][string[]]$ArgumentList = @(),
     [Parameter()][string]$StdinText = $null,
-    [switch]$SuppressStderr
+    [switch]$SuppressStderr,
+    [switch]$DiscardOutput
   )
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
     if ($null -ne $StdinText) {
-      if ($SuppressStderr) {
+      if ($DiscardOutput) {
+        if ($SuppressStderr) { $StdinText | & $FilePath @ArgumentList 2>$null | Out-Null }
+        else { $StdinText | & $FilePath @ArgumentList | Out-Null }
+        $rawOut = @()
+      } elseif ($SuppressStderr) {
         $rawOut = @($StdinText | & $FilePath @ArgumentList 2>$null)
       } else {
         $rawOut = @($StdinText | & $FilePath @ArgumentList)
       }
     } else {
-      if ($SuppressStderr) {
+      if ($DiscardOutput) {
+        if ($SuppressStderr) { & $FilePath @ArgumentList 2>$null | Out-Null }
+        else { & $FilePath @ArgumentList | Out-Null }
+        $rawOut = @()
+      } elseif ($SuppressStderr) {
         $rawOut = @(& $FilePath @ArgumentList 2>$null)
       } else {
         $rawOut = @(& $FilePath @ArgumentList)
@@ -370,7 +379,7 @@ try {
   # 1. Local Prerequisites, Clean Git Tree & Port Check (Check 11)
   # ===========================================================================
   Write-Host "`n=== Check 11: Local Windows PowerShell 5.1 Tools, Dependencies, Git & Port ===" -ForegroundColor Cyan
-  foreach ($tool in @("node", "npm", "npx", "psql", "gcloud", "git")) {
+  foreach ($tool in @("node", "npm", "psql", "gcloud", "git")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
       throw "PREFLIGHT BLOCKED: Required tool '$tool' not found on PATH."
     }
@@ -390,8 +399,12 @@ try {
     throw "PREFLIGHT BLOCKED: Required npm packages missing (run 'npm ci' first)."
   }
 
-  $tsxVer = Invoke-NativeSafe -FilePath "npx" -ArgumentList @("--no-install", "tsx", "--version")
-  if ($tsxVer.ExitCode -ne 0) { throw "PREFLIGHT BLOCKED: 'npx --no-install tsx --version' failed." }
+  $tsxCli = Join-Path (Get-Location).Path "node_modules\tsx\dist\cli.mjs"
+  if (-not (Test-Path -LiteralPath $tsxCli -PathType Leaf)) {
+    throw "PREFLIGHT BLOCKED: Local TSX entry point node_modules\tsx\dist\cli.mjs is missing. Run 'bun install --frozen-lockfile' first."
+  }
+  $tsxVer = Invoke-NativeSafe -FilePath "node" -ArgumentList @($tsxCli, "--version")
+  if ($tsxVer.ExitCode -ne 0) { throw "PREFLIGHT BLOCKED: Direct Node execution of the local TSX entry point failed." }
 
   Write-Host ("  node: {0} | npm: {1} | psql: {2}" -f ($nodeVer.Output -join ""), ($npmVer.Output -join ""), ($psqlVer.Output -join ""))
 
@@ -562,7 +575,8 @@ try {
   # ===========================================================================
   # 4. Isolated Loopback Proxy + Read-Only SQL Checks on -d postgres (Checks 4, 6, 7, 8)
   # ===========================================================================
-  $adcCheck = Invoke-NativeSafe -FilePath "gcloud" -ArgumentList @("auth", "application-default", "print-access-token") -SuppressStderr
+  # Validate ADC without retaining or displaying the bearer token in PowerShell output.
+  $adcCheck = Invoke-NativeSafe -FilePath "gcloud" -ArgumentList @("auth", "application-default", "print-access-token") -SuppressStderr -DiscardOutput
   if ($adcCheck.ExitCode -ne 0) {
     throw "PREFLIGHT BLOCKED: Google Cloud ADC token missing or expired. Run 'gcloud auth application-default login'."
   }
