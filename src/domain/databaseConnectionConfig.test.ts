@@ -125,7 +125,7 @@ test('Application runtime accepts only the dedicated runtime URL with verified T
     assert.equal(config.ssl && typeof config.ssl === 'object' && config.ssl.rejectUnauthorized, true);
     assert.equal(
       new URL(config.connectionString as string).username,
-      'samgrove_app_runtime'
+      'samgrove_app_runtime.projectref'
     );
   });
 });
@@ -144,7 +144,7 @@ test('Drizzle Kit uses a separate migration URL and verified CA TLS', () => {
     );
 
     assert.equal(credentials.host, 'aws-1-ap-southeast-1.pooler.supabase.com');
-    assert.equal(credentials.user, 'postgres');
+    assert.equal(credentials.user, 'postgres.projectref');
     assert.equal(credentials.password, 'admin@password');
     assert.equal(credentials.database, 'postgres');
     assert.equal(
