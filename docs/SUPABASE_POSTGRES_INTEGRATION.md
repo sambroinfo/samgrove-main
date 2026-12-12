@@ -7,35 +7,74 @@
 - Region: Singapore (`ap-southeast-1`)
 - PostgreSQL: 17.12
 - Initial project status: `ACTIVE_HEALTHY`
-- Initial database inspection: `public` contained zero application tables; no SAMGROVE runtime role existed.
+- Initial database inspection: no SAMGROVE application tables, policies, migrations, or runtime role.
 
-## Connection configuration
+## Connection identities
 
-The application and Drizzle Kit accept `DATABASE_URL`. Use the Supabase **Session Pooler** connection URI copied from the project's Connect panel. Keep the password in a local `.env` file or deployment secret manager. Never commit a populated connection URI.
+SAMGROVE uses separate database identities:
 
-The existing `SQL_HOST` / `SQL_USER` / `SQL_PASSWORD` / `SQL_DB_NAME` variables remain as a compatibility fallback for the previous PostgreSQL deployment.
+- `DATABASE_RUNTIME_URL`: application-only URL for `samgrove_app_runtime` (LOGIN, NOBYPASSRLS).
+- `DATABASE_MIGRATION_URL`: administrative URL for controlled Drizzle migration operations only.
+- `DATABASE_URL`: deprecated migration-only compatibility alias. The application refuses to use it as a runtime URL.
+- `DATABASE_SSL_CA_PATH`: local path to the downloaded Supabase root CA PEM certificate.
 
-## Security and migration gate
+The application pool refuses to start against Supabase if the dedicated runtime URL or CA certificate is missing. It also refuses to fall back to the Supabase `postgres` account through legacy `SQL_*` variables. Drizzle Kit uses the migration URL and the same explicit CA certificate. The TLS configuration keeps `rejectUnauthorized: true`; URL-level SSL options are removed before the driver receives the explicit CA configuration so they cannot override it.
 
-**Do not run the existing Cloud SQL rehearsal scripts against Supabase.** They invoke Google Cloud / Cloud SQL Auth Proxy and assume a disposable Cloud SQL database.
+Example local-only configuration (never commit populated credentials):
 
-**Do not apply `drizzle/0000_baseline_schema.sql`, `0001_rls_policies.sql`, or `0002_least_privilege_runtime_role.sql` to this project yet.** The current scripts contain Cloud SQL-specific owner assumptions (notably `ai_studio_admin`), role/default-privilege assumptions, and schema grants that require a Supabase-hosted PostgreSQL review first.
+```dotenv
+DATABASE_RUNTIME_URL=
+DATABASE_MIGRATION_URL=
+DATABASE_URL=
+DATABASE_SSL_CA_PATH=./certificates/supabase-prod-ca.crt
+```
 
-Initial read-only role inspection found:
+Keep the downloaded certificate under the ignored `certificates/` directory. It is public CA material, not a password, but should remain local and be deployed through the application's certificate/configuration mechanism.
 
-- `postgres`: `CREATEROLE`, `CREATEDB`, and `BYPASSRLS` enabled; not a PostgreSQL superuser.
-- `supabase_admin`: platform superuser-managed role.
-- Supabase API roles `anon`, `authenticated`, and `service_role` exist.
-- `samgrove_app_runtime` does not yet exist.
+## Supabase migration sequence
 
-The intended model remains a dedicated `samgrove_app_runtime` login role with `NOBYPASSRLS`, narrow grants, HMAC-verified transaction context, and forced RLS. A Supabase-specific migration must explicitly establish object ownership, SECURITY DEFINER function ownership/search_path/EXECUTE grants, default privileges, and the boundary between the server-side application role and Supabase API roles. Do not substitute `service_role` for the application runtime role because it bypasses RLS.
+The Drizzle journal order is:
 
-## Required next steps
+1. `0000_baseline_schema.sql`: requires `current_user = postgres`, verifies Supabase API roles exist, and removes `public` schema access plus default table/sequence privileges for `PUBLIC`, `anon`, `authenticated`, and `service_role` before creating application tables. This closes the interval before RLS is enabled.
+2. `0001_rls_policies.sql`: creates the private `samgrove_security` schema, signed transaction context functions, and ENABLE + FORCE RLS policies for all 27 application tables. Nonce records are logged tables; ephemeral transaction context and gatekeeper lock tables remain UNLOGGED.
+3. `0002_least_privilege_runtime_role.sql`: creates the runtime login and a separate NOLOGIN SECURITY DEFINER owner; grants the runtime only the required table/function privileges; removes Supabase Data API role access from the SAMGROVE schemas; configures default privileges and role search path.
 
-1. Configure a local `DATABASE_URL` using the Session Pooler URI; do not paste the password into chat or Git.
-2. Build a Supabase-specific migration path after reviewing all existing baseline and RLS SQL, including rollback and runtime connection behavior.
-3. Add automated tests for role attributes, object ownership, function privileges, RLS coverage, tenant isolation, and runtime-role denial cases.
-4. Run migrations only after a reviewed, isolated rehearsal plan and explicit operator approval.
-5. Keep `SAMGROVE_RLS_ENFORCED=false` until the full Supabase rehearsal and API tests pass.
+All three migrations must be executed in journal order by the Supabase `postgres` migration identity. Do not run the old Cloud SQL/GCP staging scripts against Supabase. Do not mark migrations applied manually.
 
-This document records the initial integration boundary; it does not authorize schema changes or enable RLS enforcement.
+## SECURITY DEFINER ownership
+
+`samgrove_security_owner` is NOLOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, BYPASSRLS, and owns the eight private SECURITY DEFINER functions. It receives only the table privileges required for:
+- validating live user/tenant/membership/role facts;
+- updating the user row through the signed user-sync entry point;
+- accessing private signing secret, transaction context, nonce, and gatekeeper state.
+
+The application runtime role is not a member of this owner role. It has NOBYPASSRLS and no direct DML privileges on `public.users`, `roles`, `permissions`, or `role_permissions`. It receives EXECUTE only on the signed context, user-sync, policy accessor, and transaction-bound gatekeeper functions.
+
+The current Express + Firebase application does not use Supabase Data API access. The migrations therefore deny `anon`, `authenticated`, and `service_role` access to the SAMGROVE `public` and private security schemas. If a future feature deliberately adopts Supabase Data API, its schema/table grants and RLS policies must be designed and reviewed separately. Never use `service_role` as the application database login because it bypasses RLS.
+
+## Runtime password provisioning
+
+The migration intentionally creates `samgrove_app_runtime` without embedding a password in SQL or Git. After the role migration has been rehearsed and explicitly approved, provision its password interactively with psql (`\\password samgrove_app_runtime`) or another secure password-management workflow. Put the resulting runtime URL only in the deployment secret store as `DATABASE_RUNTIME_URL`. Do not put the runtime password in committed migration SQL, source files, or chat.
+
+The private HMAC secret in `SAMGROVE_RLS_CONTEXT_SECRET` must also be provisioned as a server-side secret and inserted into the private signing-secret store through a reviewed secure operation. It must never be committed or exposed to browser code.
+
+## Test safety
+
+The PostgreSQL adversarial integration test no longer activates merely because `SQL_*` variables exist in `.env`. It requires all of:
+- `SAMGROVE_RUN_POSTGRES_INTEGRATION=true`
+- `SAMGROVE_RLS_TEST_DATABASE_URL`
+- `SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH`
+
+Use a dedicated disposable/rehearsal database, not the production Supabase project. The ordinary `npm test` suite should remain offline with respect to Supabase unless the explicit opt-in variables are set.
+
+## Migration and rollout gate
+
+- The target Supabase database has not been changed by this repository implementation work.
+- Do not run migrations on the target project yet.
+- Review the migration SQL and run TypeScript/unit tests first.
+- Rehearse all three migrations on a disposable Supabase-compatible PostgreSQL 17 database.
+- Verify role attributes, function ownership/ACLs, schema/table/sequence privileges, RLS coverage, signed context, user sync, tenant isolation, forged context rejection, and rollback behavior.
+- Resolve the nonce rollback caveat documented in `SUPABASE_SECURITY_AUDIT.md`.
+- Keep `SAMGROVE_RLS_ENFORCED=false` until the complete rehearsal and application tests pass.
+
+This document describes the repository implementation target; it does not indicate that the production Supabase schema has been installed.
