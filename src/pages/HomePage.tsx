@@ -207,8 +207,8 @@ export const HomePage: React.FC = () => {
                 <p className="mt-1 text-xs text-slate-400">Configurable Modules</p>
               </div>
               <div>
-                <p className="font-mono text-2xl font-semibold text-white tabular-nums">4</p>
-                <p className="mt-1 text-xs text-slate-400">Core Software Products</p>
+                <p className="font-mono text-2xl font-semibold text-white tabular-nums">{products.length}</p>
+                <p className="mt-1 text-xs text-slate-400">Catalog Products</p>
               </div>
               <div>
                 <p className="font-mono text-2xl font-semibold text-white tabular-nums">30d</p>
