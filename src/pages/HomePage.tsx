@@ -30,7 +30,7 @@ type LifecycleStatus = 'published' | 'development' | 'upcoming';
 
 const getLifecycleStatus = (product: { status?: string; lifecycleStatus?: string; published?: boolean }): LifecycleStatus => {
   const value = (product.lifecycleStatus || product.status || '').toLowerCase().replace(/[\s-]+/g, '_');
-  if (['upcoming', 'planned', 'coming_soon'].includes(value)) return 'upcoming';
+  if (['upcoming', 'planned', 'coming_soon', 'configurable_slot'].includes(value)) return 'upcoming';
   if (['development', 'under_development', 'in_development', 'beta', 'building'].includes(value)) return 'development';
   return 'published';
 };
