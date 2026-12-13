@@ -56,7 +56,12 @@ async function syncAuthenticatedUser(input: SyncUserInput) {
     if (isSignedRlsEnforced()) {
       const secret = getRlsContextSecret();
       const proof = signUserSyncPayload(
-        { uid: input.uid, grantOwner: shouldGrantOwner },
+        {
+          uid: input.uid,
+          email: storedEmail,
+          displayName: resolvedDisplayName,
+          grantOwner: shouldGrantOwner,
+        },
         secret
       );
       const result = await tx.execute(sql`
