@@ -21,6 +21,7 @@
     "@preact/signals-core": "^1.14.0",
     "@sparkjsdev/spark": "^2.2.0",
     "@tailwindcss/vite": "^4.3.5",
+    "@vercel/speed-insights": "^2.1.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/pg": "^8.23.1",
