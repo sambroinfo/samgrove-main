@@ -116,7 +116,44 @@ test('resolvePgLocalSettings and resolveSignedTxContextParams reject invalid inp
     )
   );
   assert.throws(() =>
-    signUserSyncPayload({ uid: '   ', grantOwner: false }, TEST_SIGNING_SECRET)
+    signUserSyncPayload(
+      { uid: '   ', email: 'test@example.com', displayName: 'Test', grantOwner: false },
+      TEST_SIGNING_SECRET
+    )
+  );
+});
+
+test('signUserSyncPayload binds email and display name into an unambiguous UTF-8 HMAC', () => {
+  const base = {
+    uid: 'firebase-uid',
+    email: 'user@example.com',
+    displayName: 'Name | with delimiter 😀',
+    grantOwner: false,
+  };
+  const proof = signUserSyncPayload(
+    base,
+    TEST_SIGNING_SECRET,
+    1700000000,
+    '00112233445566778899aabbccddeeff'
+  );
+  const canonical = [
+    'sync_user',
+    `${Buffer.byteLength(base.uid, 'utf8')}:${base.uid}`,
+    `${Buffer.byteLength(base.email, 'utf8')}:${base.email}`,
+    `${Buffer.byteLength(base.displayName, 'utf8')}:${base.displayName}`,
+    'false',
+    '1700000000',
+    '00112233445566778899aabbccddeeff',
+  ].join('|');
+  const expected = crypto.createHmac('sha256', TEST_SIGNING_SECRET).update(canonical, 'utf8').digest('hex');
+  assert.equal(proof.signature, expected);
+  assert.notEqual(
+    signUserSyncPayload({ ...base, email: 'attacker@example.com' }, TEST_SIGNING_SECRET, 1700000000, '00112233445566778899aabbccddeeff').signature,
+    proof.signature
+  );
+  assert.notEqual(
+    signUserSyncPayload({ ...base, displayName: 'Tampered Name' }, TEST_SIGNING_SECRET, 1700000000, '00112233445566778899aabbccddeeff').signature,
+    proof.signature
   );
 });
 
@@ -851,7 +888,12 @@ test(
           SELECT hmac_secret INTO v_secret FROM pg_temp._sec_signing_secrets WHERE id = 1 LIMIT 1;
           v_expected := pg_temp._hmac_sha256_hex(
             v_secret,
-            'sync_user|' || p_uid || '|' || CASE WHEN p_grant_owner THEN 'true' ELSE 'false' END || '|' || p_issued_at_epoch::text || '|' || p_nonce
+            'sync_user|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(p_uid, 'UTF8'))::text || ':' || p_uid || '|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(p_email, 'UTF8'))::text || ':' || p_email || '|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(COALESCE(p_display_name, ''), 'UTF8'))::text || ':' || COALESCE(p_display_name, '') || '|' ||
+            CASE WHEN p_grant_owner THEN 'true' ELSE 'false' END || '|' ||
+            p_issued_at_epoch::text || '|' || p_nonce
           );
           IF p_signature <> v_expected THEN
             RAISE EXCEPTION 'Invalid user sync signature' USING ERRCODE = '42501';
@@ -1354,8 +1396,29 @@ test(
 
         // Signed user sync succeeds via SECURITY DEFINER RPC
         const syncProof = signUserSyncPayload(
-          { uid: 'new-user-123', grantOwner: false },
+          {
+            uid: 'new-user-123',
+            email: 'new@example.com',
+            displayName: 'New User',
+            grantOwner: false,
+          },
           TEST_SIGNING_SECRET
+        );
+        await assert.rejects(
+          () =>
+            withTenantDb(
+              { mode: 'auth_lookup', userUid: 'new-user-123' },
+              async (tx) =>
+                tx.execute(sql`
+                  SELECT uid
+                  FROM pg_temp.sync_authenticated_user(
+                    'new-user-123', 'tampered@example.com', 'New User', false,
+                    ${syncProof.issuedAtEpoch}::bigint, ${syncProof.nonce}, ${syncProof.signature}
+                  )
+                `),
+              signedDbOptions
+            ),
+          (err) => extractPgErrorCode(err) === '42501'
         );
         const synced = await withTenantDb(
           { mode: 'auth_lookup', userUid: 'new-user-123' },
