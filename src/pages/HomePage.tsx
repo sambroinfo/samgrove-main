@@ -349,7 +349,7 @@ export const HomePage: React.FC = () => {
       </section>
 
       {/* Enterprise Provisioning & Licensing Request Form */}
-      <section className="border-t border-white/[0.06] bg-[#0C0F17] py-16">
+      <section id="product-inquiry" className="border-t border-white/[0.06] bg-[#0C0F17] py-16">
         <div className="mx-auto grid max-w-7xl gap-10 px-6 lg:grid-cols-12">
           <div className="lg:col-span-5">
             <h2 className="font-display text-2xl font-semibold tracking-tight text-white sm:text-3xl">
