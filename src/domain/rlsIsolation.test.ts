@@ -145,10 +145,9 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
 
   const baseline = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0000_baseline_schema.sql'), 'utf8');
   const rlsSql = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0001_rls_policies.sql'), 'utf8');
-  const roleSql = fs.readFileSync(
-    path.join(ROOT_DIR, 'drizzle/0002_least_privilege_runtime_role.sql'),
-    'utf8'
-  );
+  const roleSql = fs
+    .readFileSync(path.join(ROOT_DIR, 'drizzle/0002_least_privilege_runtime_role.sql'), 'utf8')
+    .replace(/\r\n/g, '\n');
   const rlsDown = fs.readFileSync(
     path.join(ROOT_DIR, 'drizzle/rollback/0001_rls_policies_down.sql'),
     'utf8'
