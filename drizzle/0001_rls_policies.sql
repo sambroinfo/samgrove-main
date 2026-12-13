@@ -4,10 +4,11 @@
 --   1. Custom `app.*` GUCs are NEVER trusted by RLS policies because any PostgreSQL
 --      session can mutate them via SET or set_config().
 --   2. Context verification runs inside `samgrove_security.authorize_tx_context(...)`,
---      a SECURITY DEFINER gatekeeper (owned by ai_studio_admin, search_path = pg_catalog)
+--      a SECURITY DEFINER gatekeeper (transferred to samgrove_security_owner by migration 0002, search_path = pg_catalog)
 --      that validates:
 --        a) HMAC-SHA256 signature against `samgrove_security.signing_secrets` (unreadable by runtime)
---        b) Fresh timestamp window (+/- 60 seconds) + single-use replay-blocking nonce
+--        b) Fresh timestamp window (+/- 60 seconds) + transactionally recorded nonce replay check
+--           (strict at-most-once behavior across rolled-back transactions remains a rollout blocker)
 --        c) Live DB identity/membership truth in `public.users`, `public.tenants`, `public.tenant_memberships`
 --        d) Exact binding to (pg_backend_pid(), pg_current_xact_id()) in `samgrove_security.tx_contexts`
 --   3. RLS policies read ONLY `samgrove_security.current_mode()`, `current_tenant_id()`,
@@ -38,11 +39,12 @@ CREATE UNLOGGED TABLE IF NOT EXISTS samgrove_security.tx_contexts (
 );
 REVOKE ALL ON TABLE samgrove_security.tx_contexts FROM PUBLIC;
 
-CREATE UNLOGGED TABLE IF NOT EXISTS samgrove_security.used_nonces (
+CREATE TABLE IF NOT EXISTS samgrove_security.used_nonces (
   nonce text PRIMARY KEY,
   expires_at timestamptz NOT NULL
 );
 REVOKE ALL ON TABLE samgrove_security.used_nonces FROM PUBLIC;
+-- This table is logged so nonce claims survive PostgreSQL crash recovery and failover.
 
 CREATE UNLOGGED TABLE IF NOT EXISTS samgrove_security.gatekeeper_locks (
   backend_pid integer NOT NULL,

@@ -9,6 +9,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Client } from 'pg';
 import * as schema from '../db/schema.ts';
+import { loadSupabasePgConnection } from '../db/connectionConfig.ts';
 import {
   resolvePgLocalSettings,
   resolveSignedTxContextParams,
@@ -16,7 +17,6 @@ import {
   withTenantDb,
   type SchemaDatabase,
 } from '../db/tenantDb.ts';
-import { runSeed } from '../server/seedData.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,7 +116,44 @@ test('resolvePgLocalSettings and resolveSignedTxContextParams reject invalid inp
     )
   );
   assert.throws(() =>
-    signUserSyncPayload({ uid: '   ', grantOwner: false }, TEST_SIGNING_SECRET)
+    signUserSyncPayload(
+      { uid: '   ', email: 'test@example.com', displayName: 'Test', grantOwner: false },
+      TEST_SIGNING_SECRET
+    )
+  );
+});
+
+test('signUserSyncPayload binds email and display name into an unambiguous UTF-8 HMAC', () => {
+  const base = {
+    uid: 'firebase-uid',
+    email: 'user@example.com',
+    displayName: 'Name | with delimiter 😀',
+    grantOwner: false,
+  };
+  const proof = signUserSyncPayload(
+    base,
+    TEST_SIGNING_SECRET,
+    1700000000,
+    '00112233445566778899aabbccddeeff'
+  );
+  const canonical = [
+    'sync_user',
+    `${Buffer.byteLength(base.uid, 'utf8')}:${base.uid}`,
+    `${Buffer.byteLength(base.email, 'utf8')}:${base.email}`,
+    `${Buffer.byteLength(base.displayName, 'utf8')}:${base.displayName}`,
+    'false',
+    '1700000000',
+    '00112233445566778899aabbccddeeff',
+  ].join('|');
+  const expected = crypto.createHmac('sha256', TEST_SIGNING_SECRET).update(canonical, 'utf8').digest('hex');
+  assert.equal(proof.signature, expected);
+  assert.notEqual(
+    signUserSyncPayload({ ...base, email: 'attacker@example.com' }, TEST_SIGNING_SECRET, 1700000000, '00112233445566778899aabbccddeeff').signature,
+    proof.signature
+  );
+  assert.notEqual(
+    signUserSyncPayload({ ...base, displayName: 'Tampered Name' }, TEST_SIGNING_SECRET, 1700000000, '00112233445566778899aabbccddeeff').signature,
+    proof.signature
   );
 });
 
@@ -145,10 +182,9 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
 
   const baseline = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0000_baseline_schema.sql'), 'utf8');
   const rlsSql = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0001_rls_policies.sql'), 'utf8');
-  const roleSql = fs.readFileSync(
-    path.join(ROOT_DIR, 'drizzle/0002_least_privilege_runtime_role.sql'),
-    'utf8'
-  );
+  const roleSql = fs
+    .readFileSync(path.join(ROOT_DIR, 'drizzle/0002_least_privilege_runtime_role.sql'), 'utf8')
+    .replace(/\r\n/g, '\n');
   const rlsDown = fs.readFileSync(
     path.join(ROOT_DIR, 'drizzle/rollback/0001_rls_policies_down.sql'),
     'utf8'
@@ -186,11 +222,20 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
     assert.match(rlsDown, new RegExp(`'${tbl}'`));
   }
 
+  assert.match(baseline, /REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role/);
   assert.match(roleSql, /CREATE ROLE samgrove_app_runtime/);
   assert.match(roleSql, /NOBYPASSRLS/);
-  assert.match(roleSql, /REVOKE pg_read_all_data FROM samgrove_app_runtime/);
-  assert.match(roleSql, /REVOKE TEMP ON DATABASE/);
-  assert.match(roleSql, /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.users FROM samgrove_app_runtime/);
+  assert.match(roleSql, /CREATE ROLE samgrove_security_owner/);
+  assert.match(roleSql, /BYPASSRLS/);
+  assert.ok(roleSql.includes('ALTER FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text)\n  OWNER TO samgrove_security_owner;'));
+  assert.ok(roleSql.includes('ALTER ROLE samgrove_app_runtime\n  SET search_path = pg_catalog, public, pg_temp;'));
+  assert.match(roleSql, /REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role/);
+  assert.ok(roleSql.includes('REVOKE INSERT, UPDATE, DELETE ON TABLE public.users FROM samgrove_app_runtime;'));
+  assert.ok(roleSql.includes('GRANT EXECUTE ON FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text)'));
+  assert.doesNotMatch(roleSql, /ai_studio_admin/);
+  assert.ok(rlsSql.includes('CREATE TABLE IF NOT EXISTS samgrove_security.used_nonces'));
+  assert.equal(rlsSql.includes('CREATE UNLOGGED TABLE IF NOT EXISTS samgrove_security.used_nonces'), false);
+  assert.match(roleDown, /ALTER ROLE samgrove_app_runtime NOLOGIN/);
   assert.match(roleDown, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM samgrove_app_runtime/);
 });
 
@@ -198,20 +243,26 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
 // 3. Real PostgreSQL 18.6 Adversarial Tests (GUC Spoofing, Signed Context, 27-Table Isolation)
 // -----------------------------------------------------------------------------
 
-const hasDbEnv = Boolean(
-  process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME
-);
+const hasDbEnv =
+  process.env.SAMGROVE_RUN_POSTGRES_INTEGRATION === 'true' &&
+  Boolean(
+    process.env.SAMGROVE_RLS_TEST_DATABASE_URL &&
+    process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH
+  );
 
 test(
-  'Real PostgreSQL 18.6 Adversarial Security Review: GUC spoofing blocked, HMAC+DB-truth enforced, all 27 tables isolated',
-  { skip: hasDbEnv ? false : 'Cloud SQL environment variables not configured' },
+  'Opt-in PostgreSQL adversarial security review: GUC spoofing blocked, HMAC+DB-truth enforced, all 27 tables isolated',
+  { skip: hasDbEnv ? false : 'Set SAMGROVE_RUN_POSTGRES_INTEGRATION=true plus a dedicated test database URL and CA path to opt in' },
   async (t) => {
+    const testConnection = loadSupabasePgConnection(
+      process.env.SAMGROVE_RLS_TEST_DATABASE_URL!,
+      process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!
+    );
     const tempClient = new Client({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
+      connectionString: testConnection.connectionString,
+      ssl: testConnection.ssl,
       connectionTimeoutMillis: 15000,
+      application_name: 'samgrove-rls-isolated-integration-test',
     });
     await tempClient.connect();
     const tempDb = drizzle(tempClient, { schema }) as unknown as SchemaDatabase;
@@ -837,7 +888,12 @@ test(
           SELECT hmac_secret INTO v_secret FROM pg_temp._sec_signing_secrets WHERE id = 1 LIMIT 1;
           v_expected := pg_temp._hmac_sha256_hex(
             v_secret,
-            'sync_user|' || p_uid || '|' || CASE WHEN p_grant_owner THEN 'true' ELSE 'false' END || '|' || p_issued_at_epoch::text || '|' || p_nonce
+            'sync_user|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(p_uid, 'UTF8'))::text || ':' || p_uid || '|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(p_email, 'UTF8'))::text || ':' || p_email || '|' ||
+            pg_catalog.octet_length(pg_catalog.convert_to(COALESCE(p_display_name, ''), 'UTF8'))::text || ':' || COALESCE(p_display_name, '') || '|' ||
+            CASE WHEN p_grant_owner THEN 'true' ELSE 'false' END || '|' ||
+            p_issued_at_epoch::text || '|' || p_nonce
           );
           IF p_signature <> v_expected THEN
             RAISE EXCEPTION 'Invalid user sync signature' USING ERRCODE = '42501';
@@ -1340,8 +1396,29 @@ test(
 
         // Signed user sync succeeds via SECURITY DEFINER RPC
         const syncProof = signUserSyncPayload(
-          { uid: 'new-user-123', grantOwner: false },
+          {
+            uid: 'new-user-123',
+            email: 'new@example.com',
+            displayName: 'New User',
+            grantOwner: false,
+          },
           TEST_SIGNING_SECRET
+        );
+        await assert.rejects(
+          () =>
+            withTenantDb(
+              { mode: 'auth_lookup', userUid: 'new-user-123' },
+              async (tx) =>
+                tx.execute(sql`
+                  SELECT uid
+                  FROM pg_temp.sync_authenticated_user(
+                    'new-user-123', 'tampered@example.com', 'New User', false,
+                    ${syncProof.issuedAtEpoch}::bigint, ${syncProof.nonce}, ${syncProof.signature}
+                  )
+                `),
+              signedDbOptions
+            ),
+          (err) => extractPgErrorCode(err) === '42501'
         );
         const synced = await withTenantDb(
           { mode: 'auth_lookup', userUid: 'new-user-123' },
@@ -1474,7 +1551,7 @@ test(
           (err) => extractPgErrorCode(err) === '42501'
         );
 
-        // 3) Empirical PostgreSQL 18.6 verification of seedData.ts runSeed():
+        // 3) Empirical PostgreSQL integration verification of seedData.ts runSeed():
         //    Sync serial sequences after explicit-id fixture inserts, populate via runSeed(),
         //    then run runSeed() a second time and assert ZERO INSERT/UPDATE queries execute.
         await withTenantDb(
@@ -1490,6 +1567,7 @@ test(
           signedDbOptions
         );
 
+        const { runSeed } = await import('../server/seedData.ts');
         await runSeed(signedDbOptions);
 
         const secondRunMutations: string[] = [];

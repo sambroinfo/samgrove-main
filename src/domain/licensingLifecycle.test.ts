@@ -6,7 +6,6 @@ import http from 'node:http';
 import express from 'express';
 import { eq, inArray } from 'drizzle-orm';
 import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
-import { db, pool } from '../db/index.ts';
 import {
   auditLogs,
   companyLicenses,
@@ -18,9 +17,6 @@ import {
   tenants,
   users,
 } from '../db/schema.ts';
-import { createApiRouter } from '../server/routes.ts';
-import { ensurePlatformSeeded } from '../server/seedData.ts';
-import { hashLicenseKey } from '../server/licensingSecurity.ts';
 import {
   canAccessLicensingAuthority,
   type AuthenticatedActor,
@@ -36,6 +32,16 @@ import {
   normalizeDomain,
   type LicenseRecordInput,
 } from './licensingRules.ts';
+
+let db: typeof import('../db/index.ts').db;
+let pool: typeof import('../db/index.ts').pool;
+let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
+let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
+let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
+
+const hasAppDbTest =
+  process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
+  Boolean(process.env.SAMGROVE_APP_TEST_DATABASE_URL && process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH);
 
 // -----------------------------------------------------------------------------
 // 1. Pure Domain Logic Tests (No DB / Network)
@@ -258,6 +264,31 @@ async function apiFetch(
 }
 
 before(async () => {
+  if (!hasAppDbTest) return;
+
+  const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
+  const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+  try {
+    process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_APP_TEST_DATABASE_URL!;
+    process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH!;
+    const [databaseModule, routesModule, seedModule, securityModule] = await Promise.all([
+      import('../db/index.ts'),
+      import('../server/routes.ts'),
+      import('../server/seedData.ts'),
+      import('../server/licensingSecurity.ts'),
+    ]);
+    db = databaseModule.db;
+    pool = databaseModule.pool;
+    createApiRouter = routesModule.createApiRouter;
+    ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+    hashLicenseKey = securityModule.hashLicenseKey;
+  } finally {
+    if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
+    else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
+    if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
+    else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+  }
+
   await ensurePlatformSeeded();
 
   ctx.prevEnv = {
@@ -286,7 +317,7 @@ before(async () => {
   });
   process.env.SAMGROVE_LICENSE_PRIVATE_KEY = privPem;
 
-  // Create deterministic RBAC test users and external tenant in Cloud SQL
+  // Create deterministic RBAC test users and external tenant in the disposable PostgreSQL test database
   const runSuffix = crypto.randomBytes(3).toString('hex');
   const ownerUid = `test-owner-${runSuffix}`;
   const officerUid = `test-officer-${runSuffix}`;
@@ -426,6 +457,7 @@ before(async () => {
 });
 
 after(async () => {
+  if (!hasAppDbTest) return;
   await new Promise<void>((resolve) => {
     if (ctx.server) ctx.server.close(() => resolve());
     else resolve();
@@ -437,7 +469,7 @@ after(async () => {
     else process.env[k] = v;
   }
 
-  // Clean up synthetic test records from Cloud SQL
+  // Clean up synthetic test records from the disposable PostgreSQL test database
   if (ctx.createdLicenseIds.length > 0) {
     await db.delete(companyLicenses).where(inArray(companyLicenses.id, ctx.createdLicenseIds));
   }
@@ -461,7 +493,7 @@ after(async () => {
   await pool.end();
 });
 
-test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', async () => {
+test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with SAMGROVE_APP_TEST_DATABASE_URL and SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH for a disposable database' : false }, async () => {
   // -------------------------------------------------------------------------
   // 1. Security & RBAC boundaries
   // -------------------------------------------------------------------------

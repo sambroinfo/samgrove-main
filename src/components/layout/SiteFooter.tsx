@@ -11,11 +11,14 @@ export const SiteFooter: React.FC = () => {
         <div className="grid gap-10 md:grid-cols-4">
           <div className="md:col-span-2">
             <p className="font-display text-lg font-bold tracking-tight text-white">SAMGROVE</p>
+            <p className="mt-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-blue-400">A technology brand of SR Tech &amp; Communication</p>
             <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-400">
               {copy.attribution}
             </p>
             <p className="mt-3 text-xs text-slate-500">
-              Primary Market: Bangladesh · International Expansion Architecture
+              Official product distribution &amp; sales through SR Tech &amp; Communication.
+            </p>
+            <p className="mt-2 text-xs text-slate-500">Primary Market: Bangladesh · International enquiries
             </p>
           </div>
 
