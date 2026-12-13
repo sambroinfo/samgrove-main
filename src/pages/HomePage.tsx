@@ -238,7 +238,7 @@ export const HomePage: React.FC = () => {
       </section>
 
       {/* Architectural Pillars */}
-      <section id="product-inquiry" className="border-t border-white/[0.06] bg-[#0C0F17] py-16">
+      <section className="border-t border-white/[0.06] bg-[#0C0F17] py-16">
         <div className="mx-auto max-w-7xl px-6">
           <div className="max-w-2xl">
             <h2 className="font-display text-2xl font-semibold tracking-tight text-white sm:text-3xl">
