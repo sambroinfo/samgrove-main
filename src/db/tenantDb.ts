@@ -277,7 +277,7 @@ export function resolveSignedTxContextParams(
 }
 
 export function signUserSyncPayload(
-  input: { uid: string; grantOwner: boolean },
+  input: { uid: string; email: string; displayName: string | null; grantOwner: boolean },
   secret: string,
   nowEpoch: number = Math.floor(Date.now() / 1000),
   nonce: string = crypto.randomBytes(16).toString('hex')
@@ -285,11 +285,23 @@ export function signUserSyncPayload(
   if (!secret || secret.length < 32) {
     throw new Error('Signed user sync requires a >= 32 character secret.');
   }
-  const uid = input.uid.trim();
-  if (!uid) {
-    throw new Error('User sync requires non-empty uid.');
+  const uid = input.uid;
+  const email = input.email;
+  const displayName = input.displayName ?? '';
+  if (!uid.trim() || !email.trim()) {
+    throw new Error('User sync requires non-empty uid and email.');
   }
-  const canonical = `sync_user|${uid}|${input.grantOwner ? 'true' : 'false'}|${nowEpoch}|${nonce}`;
+  // Length-prefix UTF-8 byte counts so delimiter characters in display names cannot
+  // create ambiguous canonical payloads. SQL uses octet_length(convert_to(..., 'UTF8')).
+  const canonical = [
+    'sync_user',
+    `${Buffer.byteLength(uid, 'utf8')}:${uid}`,
+    `${Buffer.byteLength(email, 'utf8')}:${email}`,
+    `${Buffer.byteLength(displayName, 'utf8')}:${displayName}`,
+    input.grantOwner ? 'true' : 'false',
+    String(nowEpoch),
+    nonce,
+  ].join('|');
   const signature = crypto.createHmac('sha256', secret).update(canonical, 'utf8').digest('hex');
   return { issuedAtEpoch: nowEpoch, nonce, signature };
 }
