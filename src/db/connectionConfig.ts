@@ -69,7 +69,7 @@ export function loadSupabasePgConnection(
   const host = parsed.hostname;
   const user = decodeURIComponent(parsed.username);
   const password = decodeURIComponent(parsed.password);
-  const database = decodeURIComponent(parsed.pathname.replace(/^\\/+/, ''));
+  const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
   const port = parsed.port ? Number(parsed.port) : 5432;
 
   if (!host || !user || !password || !database || !Number.isInteger(port) || port < 1 || port > 65535) {
