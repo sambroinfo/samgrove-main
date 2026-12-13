@@ -20,7 +20,20 @@ interface CatalogProduct {
   basePricingUsd: number;
   supportedDeploymentTypes: string[];
   modules: string[];
+  status?: string;
+  lifecycleStatus?: string;
+  published?: boolean;
 }
+
+
+type LifecycleStatus = 'published' | 'development' | 'upcoming';
+
+const getLifecycleStatus = (product: { status?: string; lifecycleStatus?: string; published?: boolean }): LifecycleStatus => {
+  const value = (product.lifecycleStatus || product.status || '').toLowerCase().replace(/[\s-]+/g, '_');
+  if (['upcoming', 'planned', 'coming_soon'].includes(value)) return 'upcoming';
+  if (['development', 'under_development', 'in_development', 'beta', 'building'].includes(value)) return 'development';
+  return 'published';
+};
 
 export const HomePage: React.FC = () => {
   const { copy, locale, currency, setLocale, setCurrency, formatPrice } = useLocale();
@@ -28,6 +41,9 @@ export const HomePage: React.FC = () => {
   const [modulesCount, setModulesCount] = useState<number>(30);
   const [loading, setLoading] = useState(true);
   const [focusedNode, setFocusedNode] = useState<FocusNodeId>('overview');
+  const publishedProducts = products.filter((product) => getLifecycleStatus(product) === 'published');
+  const developmentProducts = products.filter((product) => getLifecycleStatus(product) === 'development');
+  const upcomingProducts = products.filter((product) => getLifecycleStatus(product) === 'upcoming');
 
   // Inquiry form state
   const [fullName, setFullName] = useState('');
@@ -267,81 +283,65 @@ export const HomePage: React.FC = () => {
         </div>
       </section>
 
-      {/* Product Suite Showcase */}
-      <section className="border-t border-white/[0.06] py-16">
+      {/* Product Lifecycle Showcase */}
+      <section className="border-t border-white/[0.06] bg-[#090B10] py-20">
         <div className="mx-auto max-w-7xl px-6">
-          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-            <div>
-              <h2 className="font-display text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-                {copy.sections.productsTitle}
-              </h2>
-              <p className="mt-2 max-w-2xl text-sm text-slate-400">
-                {copy.sections.productsSubtitle}
-              </p>
+          <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+            <div className="max-w-2xl">
+              <p className="text-xs font-semibold uppercase tracking-[0.22em] text-blue-400">The SAMGROVE portfolio</p>
+              <h2 className="mt-3 font-display text-3xl font-semibold tracking-tight text-white sm:text-4xl">Software built for real operations.</h2>
+              <p className="mt-3 text-sm leading-relaxed text-slate-400">Explore available products, see what is being built, and discover what is coming next.</p>
             </div>
-            <Link
-              to="/products"
-              className="text-sm font-semibold text-blue-400 hover:text-blue-300 whitespace-nowrap"
-            >
-              View full catalog →
-            </Link>
+            <Link to="/products" className="inline-flex items-center gap-2 text-sm font-semibold text-blue-400 hover:text-blue-300">Explore all products <ArrowRight className="h-4 w-4" /></Link>
           </div>
 
           {loading ? (
-            <div className="mt-8 grid gap-6 md:grid-cols-2">
-              {[0, 1, 2, 3].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-72 animate-pulse rounded-xl border border-white/[0.06] bg-[#131824]"
-                />
-              ))}
+            <div className="mt-10 grid gap-5 md:grid-cols-2">{[0, 1, 2, 3].map((idx) => <div key={idx} className="h-64 animate-pulse rounded-2xl border border-white/[0.06] bg-[#111722]" />)}</div>
+          ) : products.length === 0 ? (
+            <div className="mt-10 rounded-2xl border border-white/10 bg-[#111722] p-8">
+              <p className="text-sm font-semibold text-white">Our software portfolio is being prepared.</p>
+              <p className="mt-2 max-w-xl text-sm text-slate-400">Product information will appear here as it is published. Contact SR Tech &amp; Communication for current availability and deployment enquiries.</p>
+              <a href="#product-inquiry" className="mt-5 inline-flex items-center gap-2 text-sm font-semibold text-blue-400 hover:text-blue-300">Talk to our team <ArrowRight className="h-4 w-4" /></a>
             </div>
           ) : (
-            <div className="mt-8 grid gap-6 md:grid-cols-2">
-              {products.map((product) => (
-                <article
-                  key={product.id}
-                  className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#131824] p-6 transition-colors hover:border-blue-500/40"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs text-slate-400">
-                          {product.category} · {product.supportedDeploymentTypes.join(' & ')}
-                        </p>
-                        <h3 className="mt-1.5 font-display text-2xl font-bold text-white">
-                          {product.name}
-                        </h3>
-                        <p className="mt-0.5 text-sm font-medium text-blue-400">
-                          {locale === 'bn' ? product.taglineBn : product.tagline}
-                        </p>
-                      </div>
-                      <div className="shrink-0">
-                        <BrandSlot name={product.name} assetUrl={product.logoSlotUrl} kind="logo" />
-                      </div>
-                    </div>
-
-                    <p className="mt-4 text-sm leading-relaxed text-slate-300">
-                      {locale === 'bn' ? product.descriptionBn : product.description}
-                    </p>
-                  </div>
-
-                  <div className="mt-6 flex items-center justify-between border-t border-white/[0.06] pt-4">
+            <div className="mt-10 space-y-12">
+              {([
+                { key: 'published', title: 'Available now', subtitle: 'Published products ready for enquiries and deployment.', items: publishedProducts, dot: 'bg-emerald-400', label: 'PUBLISHED' },
+                { key: 'development', title: 'Under development', subtitle: 'Products actively being designed and engineered.', items: developmentProducts, dot: 'bg-amber-400', label: 'IN DEVELOPMENT' },
+                { key: 'upcoming', title: 'Coming next', subtitle: 'Planned additions to the SAMGROVE software portfolio.', items: upcomingProducts, dot: 'bg-violet-400', label: 'UPCOMING' },
+              ] as const).map((group) => group.items.length > 0 && (
+                <div key={group.key}>
+                  <div className="mb-5 flex flex-wrap items-end justify-between gap-3 border-b border-white/[0.08] pb-4">
                     <div>
-                      <span className="text-xs text-slate-400">Starting Annual / Hybrid</span>
-                      <p className="font-mono text-base font-semibold text-white tabular-nums">
-                        {formatPrice(product.basePricingBdt, product.basePricingUsd)} / mo eq.
-                      </p>
+                      <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.18em] text-slate-400"><span className={`h-2 w-2 rounded-full ${group.dot}`} />{group.label}</div>
+                      <h3 className="mt-2 font-display text-2xl font-semibold text-white">{group.title}</h3>
+                      <p className="mt-1 text-sm text-slate-400">{group.subtitle}</p>
                     </div>
-                    <Link
-                      to={`/products/${product.slug}`}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/5"
-                    >
-                      Specifications
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Link>
+                    <span className="font-mono text-xs text-slate-500">{String(group.items.length).padStart(2, '0')} PRODUCTS</span>
                   </div>
-                </article>
+                  <div className="grid gap-5 md:grid-cols-2">
+                    {group.items.map((product) => (
+                      <article key={product.id} className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111722] p-6 transition-all duration-300 hover:-translate-y-1 hover:border-blue-400/40 hover:bg-[#141c2a]">
+                        <div>
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="min-w-0">
+                              <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">{product.category}</p>
+                              <h4 className="mt-2 font-display text-2xl font-bold text-white">{product.name}</h4>
+                              <p className="mt-1 text-sm font-medium text-blue-400">{locale === 'bn' ? product.taglineBn : product.tagline}</p>
+                            </div>
+                            <BrandSlot name={product.name} assetUrl={product.logoSlotUrl} kind="logo" />
+                          </div>
+                          <p className="mt-5 text-sm leading-relaxed text-slate-300">{locale === 'bn' ? product.descriptionBn : product.description}</p>
+                          <div className="mt-5 flex flex-wrap gap-2">{product.supportedDeploymentTypes.map((deployment) => <span key={deployment} className="rounded-full border border-white/10 px-2.5 py-1 text-[10px] text-slate-400">{deployment.replace('_', ' ')}</span>)}</div>
+                        </div>
+                        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
+                          <div><p className="text-[10px] uppercase tracking-wider text-slate-500">{group.key === 'published' ? 'Pricing' : 'Availability'}</p><p className="mt-1 text-sm font-semibold text-white">{group.key === 'published' ? (product.basePricingBdt > 0 || product.basePricingUsd > 0 ? formatPrice(product.basePricingBdt, product.basePricingUsd) : 'Custom pricing') : group.key === 'development' ? 'Join the early access list' : 'Roadmap announcement'}</p></div>
+                          <Link to={`/products/${product.slug}`} className="inline-flex items-center gap-2 rounded-lg border border-white/15 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:border-blue-400/50 hover:bg-blue-500/10">Explore product <ArrowRight className="h-3.5 w-3.5" /></Link>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
           )}
