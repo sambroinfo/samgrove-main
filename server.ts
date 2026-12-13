@@ -8,7 +8,8 @@ import { apiRouter } from './src/server/routes.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+// Cloud Run injects PORT. Keep 3000 as the local-development fallback.
+const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function createServer() {
@@ -44,7 +45,7 @@ async function createServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SAMGROVE full-stack server listening on http://0.0.0.0:${PORT}`);
+    console.log(`SAMGROVE full-stack server listening on port ${PORT}`);
   });
 }
 
