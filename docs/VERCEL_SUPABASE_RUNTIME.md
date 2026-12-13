@@ -3,8 +3,8 @@
 ## Runtime layout
 
 - Vercel serves the Vite application from `dist`.
-- `api/health.ts` provides a health response without importing database modules.
-- `api/[...path].ts` adapts the existing Express router to a Vercel Node Function.
+- `api/health.js` provides a health response without importing database modules.
+- `api/index.js` adapts the existing Express router to a single Vercel Node Function. The `/api/(.*)` rewrite forwards the route path as a query parameter.
 - Supabase PostgreSQL is the application database. Google Cloud Run is not part of this deployment path.
 
 ## Required Vercel environment variables
