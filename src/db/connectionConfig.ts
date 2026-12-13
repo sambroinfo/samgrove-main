@@ -130,7 +130,7 @@ export function buildRuntimePoolConfig(
   }
 
   const host = env.SQL_HOST?.trim();
-  if (host && /(?:^|\\.)supabase\\.(?:co|com)$/i.test(host)) {
+  if (host && /(?:^|\.)supabase\.(?:co|com)$/i.test(host)) {
     throw new Error(
       'Supabase application connections must use DATABASE_RUNTIME_URL with the dedicated NOBYPASSRLS runtime role and verified CA certificate.'
     );
