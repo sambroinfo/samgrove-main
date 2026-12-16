@@ -1,4 +1,7 @@
--- Local-only disposable DB rehearsal. Run from repository root with psql -f.
+-- Local-only disposable DB rehearsal.
+-- Prerequisite: apply drizzle/0000_baseline_schema.sql, 0001_rls_policies.sql,
+-- and 0003_signed_user_sync.sql to a fresh disposable local database first.
+-- This script applies later hardening migrations inside a transaction and rolls back.
 \set ON_ERROR_STOP on
 BEGIN;
 \echo === APPLY 0002 LEAST PRIVILEGE / OWNER TRANSFER ===
@@ -7,6 +10,30 @@ BEGIN;
 \i drizzle/0004_auth_sync_autocommit_hardening.sql
 \echo === APPLY 0005 TX CONTEXT TIMESTAMP HARDENING ===
 \i drizzle/0005_tx_context_timestamp_validation.sql
+\echo === APPLY 0006 TX CONTEXT NONCE AUTOCOMMIT HARDENING ===
+\i drizzle/0006_tx_context_nonce_autocommit.sql
+
+\echo === 27 TABLE RLS / FORCE RLS ASSERTIONS ===
+DO $test$
+DECLARE
+  v_table_count integer;
+  v_unprotected_count integer;
+BEGIN
+  SELECT count(*) INTO v_table_count
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='public' AND c.relkind IN ('r','p');
+  IF v_table_count <> 27 THEN
+    RAISE EXCEPTION 'FAIL: expected 27 public tables, found %', v_table_count;
+  END IF;
+  SELECT count(*) INTO v_unprotected_count
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='public' AND c.relkind IN ('r','p')
+    AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity);
+  IF v_unprotected_count <> 0 THEN
+    RAISE EXCEPTION 'FAIL: % public tables lack ENABLE+FORCE ROW LEVEL SECURITY', v_unprotected_count;
+  END IF;
+END $test$;
+
 \echo === ROLE SECURITY ASSERTIONS ===
 DO $test$
 BEGIN
@@ -20,74 +47,85 @@ BEGIN
     RAISE EXCEPTION 'FAIL: runtime has elevated role membership';
   END IF;
 END $test$;
+
 \echo === FUNCTION OWNER / SECURITY / SEARCH_PATH ASSERTIONS ===
 DO $test$
 BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname='samgrove_security' AND p.proname IN ('authorize_tx_context','sync_authenticated_user')
+    WHERE n.nspname='samgrove_security'
+      AND p.proname IN ('authorize_tx_context','sync_authenticated_user','claim_tx_context_nonce')
       AND (pg_get_userbyid(p.proowner) <> 'samgrove_security_owner' OR NOT p.prosecdef OR p.proconfig IS NULL OR NOT ('search_path=pg_catalog' = ANY(p.proconfig)))
   ) THEN RAISE EXCEPTION 'FAIL: hardened function owner/SECURITY DEFINER/search_path assertion failed'; END IF;
-  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='samgrove_security' AND p.proname IN ('authorize_tx_context','sync_authenticated_user')) <> 2 THEN
-    RAISE EXCEPTION 'FAIL: expected both hardened functions';
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='samgrove_security'
+        AND p.proname IN ('authorize_tx_context','sync_authenticated_user','claim_tx_context_nonce')) <> 3 THEN
+    RAISE EXCEPTION 'FAIL: expected all three hardened functions';
   END IF;
 END $test$;
 SELECT n.nspname, p.proname, pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS security_definer, p.proconfig
 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-WHERE n.nspname='samgrove_security' AND p.proname IN ('authorize_tx_context','sync_authenticated_user') ORDER BY p.proname;
+WHERE n.nspname='samgrove_security'
+  AND p.proname IN ('authorize_tx_context','sync_authenticated_user','claim_tx_context_nonce')
+ORDER BY p.proname;
+
 \echo === EXECUTE ACL ASSERTIONS ===
 DO $test$
 BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname='samgrove_security' AND p.proname IN ('authorize_tx_context','sync_authenticated_user')
-      AND (EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') OR NOT has_function_privilege('samgrove_app_runtime',p.oid,'EXECUTE'))
+    WHERE n.nspname='samgrove_security'
+      AND p.proname IN ('authorize_tx_context','sync_authenticated_user','claim_tx_context_nonce')
+      AND (EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+           OR NOT has_function_privilege('samgrove_app_runtime',p.oid,'EXECUTE'))
   ) THEN RAISE EXCEPTION 'FAIL: function EXECUTE ACL incorrect'; END IF;
 END $test$;
-SELECT p.proname, EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_execute,
+SELECT p.proname,
+       EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_execute,
        has_function_privilege('samgrove_app_runtime',p.oid,'EXECUTE') AS runtime_execute
 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-WHERE n.nspname='samgrove_security' AND p.proname IN ('authorize_tx_context','sync_authenticated_user') ORDER BY p.proname;
-\echo === NULL MODE REJECTED ===
+WHERE n.nspname='samgrove_security'
+  AND p.proname IN ('authorize_tx_context','sync_authenticated_user','claim_tx_context_nonce')
+ORDER BY p.proname;
+
+\echo === NULL / MALFORMED INPUT GUARDS ===
 DO $test$ BEGIN
   BEGIN
     PERFORM samgrove_security.authorize_tx_context(NULL,NULL,'test-user',NULL,NULL,NULL);
-    RAISE EXCEPTION 'FAIL: NULL mode accepted' USING ERRCODE='P0001';
+    RAISE EXCEPTION 'FAIL: NULL mode accepted';
   EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
   END;
-END $test$;
-\echo === NULL TIMESTAMP REJECTED ===
-DO $test$ BEGIN
   BEGIN
     PERFORM samgrove_security.authorize_tx_context('tenant_scoped',NULL,'test-user',NULL,repeat('a',32),repeat('b',64));
-    RAISE EXCEPTION 'FAIL: NULL timestamp accepted' USING ERRCODE='P0001';
+    RAISE EXCEPTION 'FAIL: NULL timestamp accepted';
   EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
   END;
-END $test$;
-\echo === MALFORMED NONCE REJECTED ===
-DO $test$ BEGIN
   BEGIN
     PERFORM samgrove_security.authorize_tx_context('tenant_scoped',NULL,'test-user',extract(epoch from clock_timestamp())::bigint,'BAD',repeat('b',64));
-    RAISE EXCEPTION 'FAIL: malformed nonce accepted' USING ERRCODE='P0001';
+    RAISE EXCEPTION 'FAIL: malformed nonce accepted';
   EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
   END;
-END $test$;
-\echo === NULL USER-SYNC OWNER FLAG REJECTED ===
-DO $test$ BEGIN
+  BEGIN
+    PERFORM samgrove_security.claim_tx_context_nonce(NULL,NULL,'test-user',NULL,NULL,NULL);
+    RAISE EXCEPTION 'FAIL: nonce claimer accepted NULL mode';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
+  BEGIN
+    PERFORM samgrove_security.claim_tx_context_nonce('tenant_scoped',NULL,'test-user',extract(epoch from clock_timestamp())::bigint,'BAD',repeat('b',64));
+    RAISE EXCEPTION 'FAIL: nonce claimer accepted malformed nonce';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
   BEGIN
     PERFORM * FROM samgrove_security.sync_authenticated_user('test-user','test@example.invalid',NULL,NULL,extract(epoch from clock_timestamp())::bigint,repeat('a',32),repeat('b',64));
-    RAISE EXCEPTION 'FAIL: NULL grant_owner accepted' USING ERRCODE='P0001';
+    RAISE EXCEPTION 'FAIL: NULL grant_owner accepted';
   EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
   END;
-END $test$;
-\echo === NULL USER-SYNC TIMESTAMP REJECTED ===
-DO $test$ BEGIN
   BEGIN
     PERFORM * FROM samgrove_security.sync_authenticated_user('test-user','test@example.invalid',NULL,false,NULL,repeat('a',32),repeat('b',64));
-    RAISE EXCEPTION 'FAIL: NULL user-sync timestamp accepted' USING ERRCODE='P0001';
+    RAISE EXCEPTION 'FAIL: NULL user-sync timestamp accepted';
   EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
   END;
 END $test$;
-ROLLBACK;
-\echo === PASS: 0002/0004/0005 role, owner, ACL and guard rehearsal rolled back ===
 
+ROLLBACK;
+\echo === PASS: 0002/0004/0005/0006 security, 27-table RLS, owner and ACL rehearsal rolled back ===
