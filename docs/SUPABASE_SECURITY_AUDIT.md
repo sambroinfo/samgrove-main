@@ -87,7 +87,7 @@ This update supersedes the earlier audit statements that the migrations and appl
 ### Hosted target and deployment status
 
 - The Supabase project remains unchanged: read-only inspection on 2026-12-17 found **0 public tables and 0 recorded migrations**. Security and performance advisor queries returned no lints for the currently empty application schema; this does not validate the SAMGROVE migrations.
-- The Vercel Preview deployment for `phase-01-completion` at commit `c197ba5425e87eef94edda6d467fbfb7f97a127a` is `READY`. Adding explicit `typeRoots: ["./node_modules/@types"]` cleared the previous TypeScript 7 diagnostic; the latest build log contains no `TS2688` error. A Vite chunk-size warning remains (about 1.09 MB uncompressed).
+- The Vercel Preview deployment for `phase-01-completion` at commit `e854ab720f2521cdb1c9b270ee5b4e5fecbb5166` is `READY`, and the GitHub Vercel status check is successful. Explicit `typeRoots: ["./node_modules/@types"]` cleared the TypeScript 7 `TS2688` diagnostic. Page routes and the 3D hero are lazy-loaded: the initial JS bundle is about 375 KB (118 KB gzip), while the deferred 3D chunk is about 566 KB (142 KB gzip); the remaining chunk-size warning is on that deferred 3D chunk.
 - The Vercel project does not yet have the SAMGROVE runtime/migration connection variables (`DATABASE_RUNTIME_URL`, `DATABASE_MIGRATION_URL`, `DATABASE_SSL_CA_PATH`) provisioned for the preview branch. The API therefore remains intentionally fail-closed when database-backed routes are called.
 
 ### Remaining gates
