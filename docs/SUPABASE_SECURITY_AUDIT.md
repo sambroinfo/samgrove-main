@@ -80,13 +80,14 @@ This update supersedes the earlier audit statements that the migrations and appl
 - A disposable local PostgreSQL 17 rehearsal database passed the runner's baseline check: 27 public tables, 27 FORCE-RLS tables, the required security functions, and the dedicated roles were present.
 - Local migrations `0002` through `0006` applied successfully in order. The runner verified SECURITY DEFINER ownership/search_path, runtime role flags, and the nonce-claim EXECUTE grant.
 - The local app database test run completed with **39 passed, 0 failed, 1 skipped**. The `system_seed` runtime-denial test and the licensing lifecycle and owner-bootstrap database tests passed. The single skipped test was the separate adversarial RLS review because it previously required a Supabase CA/TLS connection.
-- Static checks after adding a loopback-only adversarial test mode: PowerShell 5.1 parser passed, TypeScript lint passed, the offline test suite passed (36 passed, 0 failed, 4 intentionally skipped without database opt-ins), and `git diff --check` passed.
+- Static checks after adding a loopback-only adversarial test mode: PowerShell 5.1 parser passed, TypeScript lint passed, the offline test suite passed (38 passed, 0 failed, 4 intentionally skipped without database opt-ins), and `git diff --check` passed.
 - Added `scripts/run-local-rls-adversarial-tests.ps1`. It has not yet been executed; it performs read-only preflight and uses only temporary PostgreSQL objects on a loopback connection.
+- Extracted the four seeded product specifications into a shared server-independent catalog module. Home, catalog, and product-detail pages now retain those public specs when the database is unavailable; static fallback pricing stays at Contact for Price, and the inquiry copy no longer claims persistence before a successful database write.
 
 ### Hosted target and deployment status
 
 - The Supabase project remains unchanged: read-only inspection on 2026-12-17 found **0 public tables and 0 recorded migrations**. Security and performance advisor queries returned no lints for the currently empty application schema; this does not validate the SAMGROVE migrations.
-- The Vercel Preview deployment for `phase-01-completion` at commit `5825c82a5986da1b433908c859d317291160d4e9` is `READY`, and the GitHub Vercel status check is successful. Adding explicit `typeRoots: ["./node_modules/@types"]` cleared the previous TypeScript 7 diagnostic; the latest build log contains no `TS2688` error. A Vite chunk-size warning remains (about 1.09 MB uncompressed).
+- The Vercel Preview deployment for `phase-01-completion` at commit `c197ba5425e87eef94edda6d467fbfb7f97a127a` is `READY`. Adding explicit `typeRoots: ["./node_modules/@types"]` cleared the previous TypeScript 7 diagnostic; the latest build log contains no `TS2688` error. A Vite chunk-size warning remains (about 1.09 MB uncompressed).
 - The Vercel project does not yet have the SAMGROVE runtime/migration connection variables (`DATABASE_RUNTIME_URL`, `DATABASE_MIGRATION_URL`, `DATABASE_SSL_CA_PATH`) provisioned for the preview branch. The API therefore remains intentionally fail-closed when database-backed routes are called.
 
 ### Remaining gates
