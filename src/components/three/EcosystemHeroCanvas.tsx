@@ -111,6 +111,98 @@ function createGridTexture(anisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
+function createRoundedRectShape(width: number, height: number, radius: number): THREE.Shape {
+  const hw = width / 2;
+  const hh = height / 2;
+  const r = Math.min(radius, hw, hh);
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw + r, -hh);
+  shape.lineTo(hw - r, -hh);
+  shape.quadraticCurveTo(hw, -hh, hw, -hh + r);
+  shape.lineTo(hw, hh - r);
+  shape.quadraticCurveTo(hw, hh, hw - r, hh);
+  shape.lineTo(-hw + r, hh);
+  shape.quadraticCurveTo(-hw, hh, -hw, hh - r);
+  shape.lineTo(-hw, -hh + r);
+  shape.quadraticCurveTo(-hw, -hh, -hw + r, -hh);
+  return shape;
+}
+
+function createBrandMedallionTexture(
+  anisotropy: number,
+  onImageLoaded: () => void
+): { texture: THREE.CanvasTexture; cancel: () => void } {
+  const w = 1024;
+  const h = 288;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+
+  const paintPlateBase = () => {
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(10, 10, w - 20, h - 20);
+  };
+
+  paintPlateBase();
+  if (ctx) {
+    ctx.fillStyle = '#04182b';
+    ctx.font = '700 68px Outfit, Plus Jakarta Sans, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('SAMGROVE', w / 2, h / 2 - 12);
+    ctx.fillStyle = '#0f766e';
+    ctx.font = '600 22px Plus Jakarta Sans, sans-serif';
+    ctx.fillText('BUILDING TECHNOLOGY THAT GROWS', w / 2, h / 2 + 46);
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = anisotropy;
+  texture.needsUpdate = true;
+
+  let cancelled = false;
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => {
+    if (cancelled || !ctx) return;
+    paintPlateBase();
+    const padX = 48;
+    const padY = 26;
+    const maxW = w - padX * 2;
+    const maxH = h - padY * 2;
+    const imgRatio = (img.naturalWidth || 1173) / (img.naturalHeight || 322);
+    let drawW = maxW;
+    let drawH = drawW / imgRatio;
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = drawH * imgRatio;
+    }
+    const dx = (w - drawW) / 2;
+    const dy = (h - drawH) / 2;
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+    texture.needsUpdate = true;
+    onImageLoaded();
+  };
+  img.onerror = () => {
+    // Keep clean typographic plate fallback on load failure
+  };
+  img.src = '/assets/aistudio/samgrove_logo_whiteBG_5fe220cb.png';
+
+  return {
+    texture,
+    cancel: () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+    },
+  };
+}
+
 export const EcosystemHeroCanvas: React.FC<{
   onSelectProduct?: (slug: FocusNodeId) => void;
 }> = ({ onSelectProduct }) => {
@@ -122,6 +214,7 @@ export const EcosystemHeroCanvas: React.FC<{
       : false
   );
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
+  const [logoTextureLoaded, setLogoTextureLoaded] = useState(false);
 
   const focusRef = useRef<FocusNodeId>('overview');
   const pausedRef = useRef<boolean>(motionPaused);
@@ -285,49 +378,117 @@ export const EcosystemHeroCanvas: React.FC<{
     });
 
     // Part 1: Base octagonal plinth (bottom-center grounded at y = 0)
-    const plinth = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.32, 0.26, 8), obsidianMat);
-    plinth.position.y = 0.13;
+    const plinthGeo = new THREE.CylinderGeometry(1.18, 1.36, 0.24, 8);
+    const plinth = new THREE.Mesh(plinthGeo, obsidianMat);
+    plinth.position.y = 0.12;
     plinth.castShadow = !isSoftwareGl;
     coreGroup.add(plinth);
 
     // Part 2: Mid collar step
-    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.86, 0.96, 0.18, 24), titaniumMat);
-    collar.position.y = 0.35;
+    const collarGeo = new THREE.CylinderGeometry(0.86, 0.98, 0.16, 24);
+    const collar = new THREE.Mesh(collarGeo, titaniumMat);
+    collar.position.y = 0.32;
     coreGroup.add(collar);
 
-    // Part 3: Vertical structural pylons (3 symmetric columns)
-    const pylonGeo = new THREE.BoxGeometry(0.11, 1.35, 0.16);
-    for (let i = 0; i < 3; i++) {
-      const angle = (i * Math.PI * 2) / 3;
-      const pylon = new THREE.Mesh(pylonGeo, obsidianMat);
-      pylon.position.set(Math.cos(angle) * 0.78, 1.08, Math.sin(angle) * 0.78);
-      pylon.rotation.y = -angle;
-      coreGroup.add(pylon);
+    // Part 3: Tapered central pedestal riser + side buttress struts seating the brand plaque cleanly
+    const pylonGeo = new THREE.CylinderGeometry(0.16, 0.32, 0.56, 24);
+    const centralRiser = new THREE.Mesh(pylonGeo, obsidianMat);
+    centralRiser.position.y = 0.66;
+    coreGroup.add(centralRiser);
+
+    const strutGeo = new THREE.BoxGeometry(0.12, 0.52, 0.12);
+    for (const side of [-1, 1]) {
+      const strut = new THREE.Mesh(strutGeo, titaniumMat);
+      strut.position.set(side * 0.64, 0.64, 0);
+      strut.rotation.z = side * 0.18;
+      coreGroup.add(strut);
     }
 
-    // Part 4: Outer orbital gimbal ring
-    const outerGimbal = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.038, 16, 64), titaniumMat);
-    outerGimbal.position.y = 1.32;
-    outerGimbal.rotation.x = Math.PI * 0.35;
+    // Part 4: Lower horizontal telemetry gimbal ring (orbits cleanly below the brand plaque)
+    const outerGimbalGeo = new THREE.TorusGeometry(1.46, 0.032, 16, 72);
+    const outerGimbal = new THREE.Mesh(outerGimbalGeo, titaniumMat);
+    outerGimbal.position.y = 0.58;
+    outerGimbal.rotation.x = Math.PI * 0.48;
     coreGroup.add(outerGimbal);
 
-    // Part 5: Inner violet/cobalt licensing telemetry ring
-    const innerGimbal = new THREE.Mesh(
-      new THREE.TorusGeometry(0.84, 0.026, 16, 48),
-      cobaltAccentMat
-    );
-    innerGimbal.position.y = 1.32;
-    innerGimbal.rotation.y = Math.PI * 0.25;
+    // Part 5: Cobalt halo ring framing the outer perimeter of the brand medallion without crossing its face
+    const innerGimbalGeo = new THREE.TorusGeometry(1.34, 0.024, 16, 64);
+    const innerGimbal = new THREE.Mesh(innerGimbalGeo, cobaltAccentMat);
+    innerGimbal.position.y = 1.25;
+    innerGimbal.rotation.x = 0.05;
     coreGroup.add(innerGimbal);
 
-    // Part 6: Faceted sapphire Licensing Core Prism
-    const coreCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.46, 0), crystalMat);
-    coreCrystal.position.y = 1.32;
+    // Part 6: Central SAMGROVE Architectural Brand Medallion (Middle Area Focal Point)
+    const brandPlaqueGroup = new THREE.Group();
+    brandPlaqueGroup.position.set(0, 1.25, 0);
+    coreGroup.add(brandPlaqueGroup);
+
+    const plaqueBezelShape = createRoundedRectShape(2.14, 0.64, 0.08);
+    const plaqueBezelGeo = new THREE.ExtrudeGeometry(plaqueBezelShape, {
+      depth: 0.055,
+      bevelEnabled: true,
+      bevelThickness: 0.016,
+      bevelSize: 0.016,
+      bevelSegments: 2,
+    });
+    plaqueBezelGeo.center();
+    const plaqueBezel = new THREE.Mesh(plaqueBezelGeo, titaniumMat);
+    plaqueBezel.castShadow = !isSoftwareGl;
+    brandPlaqueGroup.add(plaqueBezel);
+
+    const emeraldTrimMat = new THREE.MeshStandardMaterial({
+      color: 0x10b981,
+      roughness: 0.25,
+      metalness: 0.65,
+      emissive: 0x059669,
+      emissiveIntensity: 0.3,
+    });
+    const trimBarGeo = new THREE.BoxGeometry(1.96, 0.022, 0.095);
+    const topTrim = new THREE.Mesh(trimBarGeo, emeraldTrimMat);
+    topTrim.position.y = 0.325;
+    brandPlaqueGroup.add(topTrim);
+    const bottomTrim = new THREE.Mesh(trimBarGeo, cobaltAccentMat);
+    bottomTrim.position.y = -0.325;
+    brandPlaqueGroup.add(bottomTrim);
+
+    const brandTexHandle = createBrandMedallionTexture(maxAniso, () => {
+      setLogoTextureLoaded(true);
+      if (!disposed) {
+        renderer.render(scene, camera);
+      }
+    });
+    const logoFaceMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: brandTexHandle.texture,
+      emissive: 0xffffff,
+      emissiveMap: brandTexHandle.texture,
+      emissiveIntensity: 0.68,
+      roughness: 0.22,
+      metalness: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const logoFaceGeo = new THREE.PlaneGeometry(2.02, 0.568);
+    const frontLogoFace = new THREE.Mesh(logoFaceGeo, logoFaceMat);
+    frontLogoFace.position.z = 0.048;
+    brandPlaqueGroup.add(frontLogoFace);
+
+    const backLogoFace = new THREE.Mesh(logoFaceGeo, logoFaceMat);
+    backLogoFace.position.z = -0.048;
+    backLogoFace.rotation.y = Math.PI;
+    brandPlaqueGroup.add(backLogoFace);
+
+    // Part 7: Upper faceted sapphire Licensing Core Crown above the brand medallion
+    const coreCrystalGeo = new THREE.OctahedronGeometry(0.24, 0);
+    const coreCrystal = new THREE.Mesh(coreCrystalGeo, crystalMat);
+    coreCrystal.position.y = 2.04;
     coreGroup.add(coreCrystal);
 
-    // Part 7: Upper crown ring
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.64, 0.12, 24), titaniumMat);
-    crown.position.y = 1.88;
+    const crownGeo = new THREE.TorusGeometry(0.38, 0.02, 12, 48);
+    const crown = new THREE.Mesh(crownGeo, titaniumMat);
+    crown.rotation.x = Math.PI / 2;
+    crown.position.y = 2.04;
     coreGroup.add(crown);
 
     // 4 Satellite Composite SaaS Product Modules + Curved Conduit Tubes
@@ -335,6 +496,7 @@ export const EcosystemHeroCanvas: React.FC<{
     const disposables: Array<{ dispose: () => void }> = [
       gridTex,
       shadowTex,
+      brandTexHandle.texture,
       floorGeo,
       floorMat,
       nodeGeo,
@@ -342,8 +504,20 @@ export const EcosystemHeroCanvas: React.FC<{
       obsidianMat,
       titaniumMat,
       cobaltAccentMat,
+      emeraldTrimMat,
       crystalMat,
+      logoFaceMat,
+      plinthGeo,
+      collarGeo,
       pylonGeo,
+      strutGeo,
+      outerGimbalGeo,
+      innerGimbalGeo,
+      plaqueBezelGeo,
+      trimBarGeo,
+      logoFaceGeo,
+      coreCrystalGeo,
+      crownGeo,
       envTex,
     ];
 
@@ -473,10 +647,12 @@ export const EcosystemHeroCanvas: React.FC<{
 
       if (!pausedRef.current) {
         elapsed += dt;
-        outerGimbal.rotation.z += dt * 0.35;
-        innerGimbal.rotation.x += dt * 0.45;
-        coreCrystal.rotation.y += dt * 0.55;
-        coreCrystal.position.y = 1.32 + Math.sin(elapsed * 1.4) * 0.04;
+        outerGimbal.rotation.z += dt * 0.28;
+        innerGimbal.rotation.y = Math.sin(elapsed * 0.45) * 0.14;
+        brandPlaqueGroup.position.y = 1.25 + Math.sin(elapsed * 1.2) * 0.015;
+        brandPlaqueGroup.rotation.y = Math.sin(elapsed * 0.55) * 0.1;
+        coreCrystal.rotation.y += dt * 0.6;
+        coreCrystal.position.y = 2.04 + Math.sin(elapsed * 1.4) * 0.03;
         satelliteMeshes.forEach((sat, i) => {
           sat.prism.rotation.y += dt * 0.6;
           sat.prism.position.y = sat.meta.position[1] + 0.15 + Math.sin(elapsed * 1.5 + i) * 0.03;
@@ -521,6 +697,7 @@ export const EcosystemHeroCanvas: React.FC<{
 
     return () => {
       disposed = true;
+      brandTexHandle.cancel();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       domEl.removeEventListener('pointerdown', onPointerDown);
@@ -541,6 +718,7 @@ export const EcosystemHeroCanvas: React.FC<{
       <div
         ref={mountRef}
         data-testid="ecosystem-3d-canvas"
+        data-logo-loaded={logoTextureLoaded ? 'true' : 'false'}
         aria-label="Interactive 3D SAMGROVE Multi-Tenant and Central Licensing Architecture"
         className="h-full w-full cursor-grab active:cursor-grabbing"
       />

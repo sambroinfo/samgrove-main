@@ -7,6 +7,7 @@ export const SiteHeader: React.FC = () => {
   const { copy } = useLocale();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [logoError, setLogoError] = useState(false);
 
   const navItems = [
     { label: copy.nav.ecosystem, to: '/' },
@@ -17,11 +18,26 @@ export const SiteHeader: React.FC = () => {
 
   return (
     <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#090B10]/95 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
-        {/* Zone 1: Single clean wordmark */}
-        <Link to="/" className="flex shrink-0 flex-col leading-none">
-          <span className="font-display text-xl font-bold tracking-tight text-white">SAMGROVE</span>
-          <span className="mt-1 text-[9px] font-medium tracking-[0.12em] text-slate-500">A TECHNOLOGY BRAND</span>
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-3.5">
+        {/* Zone 1: Single clean brand mark */}
+        <Link
+          to="/"
+          aria-label="SAMGROVE Home"
+          className="inline-flex shrink-0 items-center rounded-lg bg-white px-3 py-1.5 shadow-sm ring-1 ring-white/20 transition-opacity hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+        >
+          {!logoError ? (
+            <img
+              src="/assets/aistudio/samgrove_logo_whiteBG_5fe220cb.png"
+              alt="SAMGROVE — Building Technology That Grows"
+              referrerPolicy="no-referrer"
+              onError={() => setLogoError(true)}
+              className="block h-8 w-auto object-contain sm:h-9"
+            />
+          ) : (
+            <span className="px-1 font-display text-lg font-bold tracking-tight text-slate-950 whitespace-nowrap">
+              SAMGROVE
+            </span>
+          )}
         </Link>
 
         {/* Zone 2: 4 concise single-line text nav links */}
