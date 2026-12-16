@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
-import { withTenantDb, type WithTenantDbOptions } from '../db/tenantDb.ts';
+import { and, eq, sql } from 'drizzle-orm';
+import { isSignedRlsEnforced, withTenantDb, type WithTenantDbOptions } from '../db/tenantDb.ts';
 import {
   companyBranches,
   companyLicenses,
@@ -157,9 +157,47 @@ const INITIAL_PRODUCTS = [
 
 let seedPromise: Promise<void> | null = null;
 
-export function ensurePlatformSeeded(): Promise<void> {
+async function assertPlatformSeedReady(): Promise<void> {
+  await withTenantDb(
+    { mode: 'auth_lookup', userUid: 'samgrove-seed-readiness' },
+    async (db) => {
+      const [identity] = await db.select().from(platformIdentities).limit(1);
+      const modules = await db.select({ key: platformModules.key }).from(platformModules);
+      const [primaryTenant] = await db
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.slug, 'samgrove-primary'))
+        .limit(1);
+      const roleRows = await db.select({ id: roles.id }).from(roles).limit(1);
+      const permissionRows = await db.select({ id: permissions.id }).from(permissions).limit(1);
+      const productRows = await db.select({ id: softwareProducts.id }).from(softwareProducts).limit(1);
+      const planRows = await db.select({ id: licensePlans.id }).from(licensePlans).limit(1);
+      const catalogRows = await db.select({ productId: productModulesCatalog.productId }).from(productModulesCatalog).limit(1);
+
+      if (
+        !identity ||
+        modules.length < PLATFORM_MODULE_CATALOG.length ||
+        !primaryTenant ||
+        roleRows.length === 0 ||
+        permissionRows.length === 0 ||
+        productRows.length === 0 ||
+        planRows.length === 0 ||
+        catalogRows.length === 0
+      ) {
+        throw new Error(
+          'Platform seed data is missing or incomplete. Run the approved administrative bootstrap before serving API traffic.'
+        );
+      }
+    }
+  );
+}
+
+export function ensurePlatformSeeded(options?: WithTenantDbOptions): Promise<void> {
   if (!seedPromise) {
-    seedPromise = runSeed().catch((err) => {
+    const bootstrap = options?.executor || !isSignedRlsEnforced()
+      ? runSeed(options)
+      : assertPlatformSeedReady();
+    seedPromise = bootstrap.catch((err) => {
       seedPromise = null;
       throw err;
     });
@@ -168,9 +206,16 @@ export function ensurePlatformSeeded(): Promise<void> {
 }
 
 export async function runSeed(dbOptions?: WithTenantDbOptions): Promise<void> {
+  if (isSignedRlsEnforced() && !dbOptions?.executor) {
+    throw new Error(
+      'Refusing to seed through the RLS runtime connection. Supply an approved administrative executor for one-time bootstrap.'
+    );
+  }
+
   return withTenantDb(
     { mode: 'system_seed', isPlatformOwner: true, userUid: 'system-seed' },
     async (db) => {
+      await db.execute(sql`SELECT pg_advisory_xact_lock(1936156741, 1)`);
   // 1. Platform Identity
   const existingIdentity = await db.select().from(platformIdentities).limit(1);
   if (existingIdentity.length === 0) {

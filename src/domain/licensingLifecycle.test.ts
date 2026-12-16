@@ -12,6 +12,7 @@ import {
   licensedCompanies,
   licensingIdempotencyKeys,
   roles,
+  platformIdentities,
   softwareProducts,
   tenantMemberships,
   tenants,
@@ -39,6 +40,7 @@ let fixturePool: import('pg').Pool;
 let dbConnectionsReady = false;
 let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
 let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
+let withTenantDb: typeof import('../db/tenantDb.ts').withTenantDb;
 let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
 
 const hasAppDbTest =
@@ -276,11 +278,12 @@ before(async () => {
   try {
     Object.assign(process.env, connections.runtimeEnv);
     for (const key of ['DATABASE_RUNTIME_URL', 'DATABASE_SSL_CA_PATH', 'DATABASE_URL', 'DATABASE_MIGRATION_URL']) delete process.env[key];
-    const [databaseModule, routesModule, seedModule, securityModule] = await Promise.all([
+    const [databaseModule, routesModule, seedModule, securityModule, tenantDbModule] = await Promise.all([
       import('../db/index.ts'),
       import('../server/routes.ts'),
       import('../server/seedData.ts'),
       import('../server/licensingSecurity.ts'),
+      import('../db/tenantDb.ts'),
     ]);
     fixtureDb = connections.fixtureDb;
     fixturePool = connections.fixturePool;
@@ -288,6 +291,7 @@ before(async () => {
     dbConnectionsReady = true;
     createApiRouter = routesModule.createApiRouter;
     ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+    withTenantDb = tenantDbModule.withTenantDb;
     hashLicenseKey = securityModule.hashLicenseKey;
   } catch (error) {
     await connections.fixturePool.end();
@@ -299,7 +303,7 @@ before(async () => {
     }
   }
 
-  await ensurePlatformSeeded();
+  await ensurePlatformSeeded({ executor: fixtureDb });
 
   ctx.prevEnv = {
     SAMGROVE_LICENSE_KEY_ID: process.env.SAMGROVE_LICENSE_KEY_ID,
@@ -464,6 +468,24 @@ before(async () => {
       resolve();
     });
   });
+});
+
+test('RLS runtime cannot authorize the privileged system_seed mode', { skip: !hasAppDbTest ? 'Requires the disposable local RLS integration database' : false }, async () => {
+  await assert.rejects(
+    () =>
+      withTenantDb(
+        { mode: 'system_seed', isPlatformOwner: true, userUid: 'system-seed' },
+        async (tx) => tx.select().from(platformIdentities).limit(1)
+      ),
+    (error: unknown) => {
+      let current: unknown = error;
+      while (current instanceof Error) {
+        if (/DB identity verification failed for system_seed/.test(current.message)) return true;
+        current = current.cause;
+      }
+      return false;
+    }
+  );
 });
 
 after(async () => {

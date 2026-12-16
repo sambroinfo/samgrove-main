@@ -205,7 +205,7 @@ before(async () => {
     }
   }
 
-  await ensurePlatformSeeded();
+  await ensurePlatformSeeded({ executor: fixtureDb });
   state.prevOwnerEmail = process.env.PLATFORM_OWNER_EMAIL;
 
   const app = express();

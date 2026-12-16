@@ -50,7 +50,7 @@ export function createApiRouter(deps: ApiRouterDeps = {}) {
     } catch (error) {
       console.error('Database initialization error:', error);
       res.status(503).json({
-        error: 'Platform database is temporarily unavailable. Verify Cloud SQL connectivity.',
+        error: 'Platform database is temporarily unavailable. Verify database connectivity and administrative bootstrap readiness.',
       });
     }
   });

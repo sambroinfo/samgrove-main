@@ -222,6 +222,14 @@ BEGIN
       IF NOT v_authorized THEN
         RAISE EXCEPTION 'DB membership verification failed for tenant_scoped' USING ERRCODE = '42501';
       END IF;
+    ELSIF p_mode = 'system_seed' THEN
+      -- Bootstrap writes are restricted to a database migration/admin login.
+      -- The normal application runtime role is never a member of this owner role.
+      SELECT pg_catalog.pg_has_role(session_user, 'samgrove_security_owner', 'MEMBER')
+        INTO v_authorized;
+      IF NOT v_authorized THEN
+        RAISE EXCEPTION 'DB identity verification failed for system_seed' USING ERRCODE = '42501';
+      END IF;
     END IF;
   EXCEPTION WHEN OTHERS THEN
     DELETE FROM samgrove_security.gatekeeper_locks
