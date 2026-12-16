@@ -36,14 +36,18 @@ Keep the downloaded certificate under the ignored `certificates/` directory. It 
 The Drizzle journal order is:
 
 1. `0000_baseline_schema.sql`: requires `current_user = postgres`, verifies Supabase API roles exist, and removes `public` schema access plus default table/sequence privileges for `PUBLIC`, `anon`, `authenticated`, and `service_role` before creating application tables. This closes the interval before RLS is enabled.
-2. `0001_rls_policies.sql`: creates the private `samgrove_security` schema, signed transaction context functions, and ENABLE + FORCE RLS policies for all 27 application tables. Nonce records are logged tables; ephemeral transaction context and gatekeeper lock tables remain UNLOGGED.
+2. `0001_rls_policies.sql`: creates the private `samgrove_security` schema, signed transaction context functions, and the complete context-aware ENABLE + FORCE RLS policy set for all 27 application tables. Nonce records are logged tables; ephemeral transaction context and gatekeeper lock tables remain UNLOGGED.
 3. `0002_least_privilege_runtime_role.sql`: creates the runtime login and a separate NOLOGIN SECURITY DEFINER owner; grants the runtime only the required table/function privileges; removes Supabase Data API role access from the SAMGROVE schemas; configures default privileges and role search path.
 4. 0003_signed_user_sync_payload.sql: binds all mutable Firebase user-sync fields into the signed HMAC payload.
 5. 0004_auth_sync_autocommit_hardening.sql: validates and consumes the user-sync nonce in a standalone autocommit RPC so a later request rollback cannot undo the user-sync claim.
 6. 0005_tx_context_timestamp_validation.sql: hardens signed transaction-context mode, timestamp, nonce, and signature validation.
 7. 0006_tx_context_nonce_autocommit.sql: commits the signed transaction nonce claim through a standalone RPC before opening the protected business transaction; rollback cannot restore the nonce. Disposable PostgreSQL 17 replay/rollback rehearsal is still required before RLS enforcement.
+8. `rls_for_remaining_tables.sql`: enables and forces RLS on all four private gatekeeper tables, and reconciles the SELECT policies on users, roles, permissions, and role_permissions to the same context-aware predicates in the current 0001 source. It removes the temporary broad runtime-read policy names from the earlier rehearsal snapshot; it never uses `USING (true)`. The private gatekeeper tables intentionally have no runtime grants or policies.
+9. `rls_policy_context_reconciliation.sql`: reasserts the context-aware SELECT policies as a forward-only correction for rehearsal databases that had already applied the earlier broad policy variant.
 
-All three migrations must be executed in journal order by the Supabase `postgres` migration identity. Do not run the old Cloud SQL/GCP staging scripts against Supabase. Do not mark migrations applied manually.
+After migration 9, all 27 public tables and all four private security tables must have both `relrowsecurity` and `relforcerowsecurity` set. The current checked-in 0001 source defines 108 public policies; the older rehearsal snapshot had 92 before migration 8 and 96 afterward. The private security tables have no direct runtime access, and no `samgrove_runtime_read_*` policy may remain.
+
+All nine migrations must be executed in Drizzle journal order by the Supabase `postgres` migration identity. Do not run the old Cloud SQL/GCP staging scripts against Supabase. Do not mark migrations applied manually.
 
 ## SECURITY DEFINER ownership
 
@@ -73,7 +77,7 @@ The owner-bootstrap and licensing E2E database tests also require `SAMGROVE_RUN_
 
 ### Loopback-only local adversarial test runner
 
-After the disposable local PostgreSQL 17 database has the 27-table baseline, FORCE RLS, and migration 0006 installed, run:
+After the disposable local PostgreSQL 17 database has the 27-table baseline and migrations 0006–0008 installed, run:
 
 ```powershell
 .\scripts\run-local-rls-adversarial-tests.ps1
@@ -82,7 +86,7 @@ After the disposable local PostgreSQL 17 database has the 27-table baseline, FOR
 This runner:
 - accepts only a database name beginning with `samgrove_rls_rehearsal_` and a loopback host;
 - prompts for the local PostgreSQL administrator password as a hidden secure input;
-- verifies 27 tables, 27 FORCE-RLS tables, and the migration 0006 nonce-claim function before starting;
+- verifies 27 public FORCE-RLS tables, four private FORCE-RLS tables, zero broad `samgrove_runtime_read_*` policies, and the migration 0006 nonce-claim function before starting;
 - enables the adversarial test's non-TLS connection mode only for `127.0.0.1`, `localhost`, or `::1`;
 - creates its fixtures in the test connection's temporary schema and does not apply migrations or persist application data;
 - restores the previous process environment and disposes the secure password object.
@@ -91,10 +95,10 @@ This local-only mode is not a substitute for the separate hosted Supabase-compat
 
 ## Migration and rollout gate
 
-- The target Supabase database has not been changed by this repository implementation work.
+- The production Supabase project `samgrove-main` has not been changed. A separate disposable free-tier project, `samgrove-phase01-rehearsal`, was used for the PostgreSQL 17.12 migration and RLS rehearsal.
 - Do not run migrations on the target project yet.
 - Review the migration SQL and run TypeScript/unit tests first.
-- Rehearse all three migrations on a disposable Supabase-compatible PostgreSQL 17 database.
+- Rehearse all nine migrations on a disposable Supabase-compatible PostgreSQL 17 database.
 - Verify role attributes, function ownership/ACLs, schema/table/sequence privileges, RLS coverage, signed context, user sync, tenant isolation, forged context rejection, and rollback behavior.
 - Resolve the nonce rollback caveat documented in `SUPABASE_SECURITY_AUDIT.md`.
 - Keep `SAMGROVE_RLS_ENFORCED=false` until the complete rehearsal and application tests pass.

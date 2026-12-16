@@ -50,6 +50,20 @@
       "when": 1765200360000,
       "tag": "0006_tx_context_nonce_autocommit",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1765922500000,
+      "tag": "rls_for_remaining_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1765923000000,
+      "tag": "rls_policy_context_reconciliation",
+      "breakpoints": true
     }
   ]
 }

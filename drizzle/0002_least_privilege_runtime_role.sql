@@ -82,7 +82,19 @@ BEGIN
     'service_role',
     'samgrove_security_owner'
   ] LOOP
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    -- Supabase-managed built-in roles may exist without being granted to the
+    -- runtime login. Revoke only an actual membership; attempting REVOKE for a
+    -- non-member can fail when the migration role lacks ADMIN OPTION on that
+    -- managed role. If an unexpected membership does exist and cannot be
+    -- revoked by this migration identity, let PostgreSQL abort the migration.
+    IF EXISTS (
+      SELECT 1
+      FROM pg_auth_members m
+      JOIN pg_roles granted_role ON granted_role.oid = m.roleid
+      JOIN pg_roles member_role ON member_role.oid = m.member
+      WHERE granted_role.rolname = v_role
+        AND member_role.rolname = 'samgrove_app_runtime'
+    ) THEN
       EXECUTE format('REVOKE %I FROM samgrove_app_runtime', v_role);
     END IF;
   END LOOP;

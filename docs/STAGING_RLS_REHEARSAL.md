@@ -90,7 +90,7 @@ END $$;
 SQL
 ```
 
-Verify 27 tables with `FORCE ROW LEVEL SECURITY` and 108 policies (4 per table):
+With the current checked-in `0001_rls_policies.sql`, verify all 27 public tables with `FORCE ROW LEVEL SECURITY` and 108 context-aware policies (4 per table). An earlier rehearsal snapshot applied only 23 tables/92 policies; `rls_for_remaining_tables.sql` and `rls_policy_context_reconciliation.sql` after `0006` reconcile those four SELECT policies and force RLS on all four private gatekeeper tables:
 
 ```bash
 psql -X -d samgrove_rls_staging -c "
@@ -101,7 +101,7 @@ psql -X -d samgrove_rls_staging -c "
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = 'public' AND c.relkind = 'r';
 "
-# Expected: forced_rls_tables = 27, policy_count = 108
+# Expected with current 0001 source: forced_rls_tables = 27, policy_count = 108
 ```
 
 ### Step 2.3 — Provision HMAC Signing Secret (`$1` Parameterized) & Run Initial Seed

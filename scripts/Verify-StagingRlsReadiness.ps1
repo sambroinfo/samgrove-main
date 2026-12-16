@@ -187,6 +187,8 @@ $requiredFiles = @(
   "drizzle\0000_baseline_schema.sql",
   "drizzle\0001_rls_policies.sql",
   "drizzle\0002_least_privilege_runtime_role.sql",
+  "drizzle\rls_for_remaining_tables.sql",
+  "drizzle\rls_policy_context_reconciliation.sql",
   "drizzle\rollback\0001_rls_policies_down.sql",
   "drizzle\rollback\0002_least_privilege_runtime_role_down.sql",
   "scripts\StagingRls.Common.ps1",

@@ -250,6 +250,12 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
   const roleSql = fs
     .readFileSync(path.join(ROOT_DIR, 'drizzle/0002_least_privilege_runtime_role.sql'), 'utf8')
     .replace(/\r\n/g, '\n');
+  const rlsCompletionSql = fs
+    .readFileSync(path.join(ROOT_DIR, 'drizzle/rls_for_remaining_tables.sql'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const rlsPolicyReconciliationSql = fs
+    .readFileSync(path.join(ROOT_DIR, 'drizzle/rls_policy_context_reconciliation.sql'), 'utf8')
+    .replace(/\r\n/g, '\n');
   const rlsDown = fs.readFileSync(
     path.join(ROOT_DIR, 'drizzle/rollback/0001_rls_policies_down.sql'),
     'utf8'
@@ -290,6 +296,12 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
   assert.match(baseline, /REVOKE ALL ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role/);
   assert.match(roleSql, /CREATE ROLE samgrove_app_runtime/);
   assert.match(roleSql, /NOBYPASSRLS/);
+  assert.match(roleSql, /FROM pg_auth_members/);
+  assert.match(rlsCompletionSql, /ALTER TABLE samgrove_security\.signing_secrets FORCE ROW LEVEL SECURITY/);
+  assert.match(rlsCompletionSql, /CREATE POLICY users_select ON public\.users FOR SELECT/);
+  assert.doesNotMatch(rlsCompletionSql, /CREATE POLICY [^;]+USING\s*\(\s*true\s*\)/i);
+  assert.match(rlsPolicyReconciliationSql, /DROP POLICY IF EXISTS samgrove_runtime_read_users/);
+  assert.doesNotMatch(rlsPolicyReconciliationSql, /CREATE POLICY [^;]+USING\s*\(\s*true\s*\)/i);
   assert.match(roleSql, /CREATE ROLE samgrove_security_owner/);
   assert.match(roleSql, /BYPASSRLS/);
   assert.ok(roleSql.includes('ALTER FUNCTION samgrove_security.authorize_tx_context(text, text, text, bigint, text, text)\n  OWNER TO samgrove_security_owner;'));

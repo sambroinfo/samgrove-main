@@ -34,13 +34,15 @@ try {
 SELECT
   (SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE')::text || '|' ||
   (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relrowsecurity AND c.relforcerowsecurity)::text || '|' ||
+  (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='samgrove_security' AND c.relkind IN ('r','p') AND c.relrowsecurity AND c.relforcerowsecurity)::text || '|' ||
+  (SELECT count(*) FROM pg_policies WHERE schemaname='public' AND policyname LIKE 'samgrove_runtime_read_%')::text || '|' ||
   CASE WHEN to_regprocedure('samgrove_security.claim_tx_context_nonce(text,text,text,bigint,text,text)') IS NULL THEN '0' ELSE '1' END;
 '@
   $preflightOutput = @(& $psql @connectionArgs -At -c $preflightSql)
   if ($LASTEXITCODE -ne 0) { throw 'Local PostgreSQL preflight failed; no tests were run.' }
   $preflight = ($preflightOutput | Select-Object -Last 1)
-  if ([string]::IsNullOrWhiteSpace($preflight) -or $preflight.Trim() -ne '27|27|1') {
-    throw "Local RLS baseline mismatch ($preflight). Expected 27 tables, 27 FORCE-RLS tables, and migration 0006 nonce claim. No tests were run."
+  if ([string]::IsNullOrWhiteSpace($preflight) -or $preflight.Trim() -ne '27|27|4|0|1') {
+    throw "Local RLS baseline mismatch ($preflight). Expected 27 public FORCE-RLS tables, 4 private FORCE-RLS tables, zero broad runtime-read policies, and migration 0006 nonce claim (0007/0008 RLS policy reconciliation). No tests were run."
   }
 
   $escapedPassword = [Uri]::EscapeDataString($adminPassword)
