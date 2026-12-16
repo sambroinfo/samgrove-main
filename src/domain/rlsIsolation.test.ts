@@ -305,24 +305,38 @@ test('All 27 schema tables enforce FORCE RLS, zero raw app.* GUC trust, and safe
 });
 
 // -----------------------------------------------------------------------------
-// 3. Real PostgreSQL 18.6 Adversarial Tests (GUC Spoofing, Signed Context, 27-Table Isolation)
+// 3. Real PostgreSQL Adversarial Tests (GUC Spoofing, Signed Context, 27-Table Isolation)
 // -----------------------------------------------------------------------------
 
+const rlsTestDatabaseUrl = process.env.SAMGROVE_RLS_TEST_DATABASE_URL;
+const rlsTestLocalMode = process.env.SAMGROVE_RLS_TEST_LOCAL === 'true';
 const hasDbEnv =
   process.env.SAMGROVE_RUN_POSTGRES_INTEGRATION === 'true' &&
-  Boolean(
-    process.env.SAMGROVE_RLS_TEST_DATABASE_URL &&
-    process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH
-  );
+  Boolean(rlsTestDatabaseUrl) &&
+  (rlsTestLocalMode || Boolean(process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH));
+
+function resolveRlsTestConnection() {
+  if (!rlsTestLocalMode) {
+    return loadSupabasePgConnection(
+      rlsTestDatabaseUrl!,
+      process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!
+    );
+  }
+
+  const parsed = new URL(rlsTestDatabaseUrl!);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!['127.0.0.1', 'localhost', '::1'].includes(hostname)) {
+    throw new Error('Local RLS integration mode is restricted to loopback PostgreSQL hosts.');
+  }
+
+  return { connectionString: rlsTestDatabaseUrl!, ssl: false };
+}
 
 test(
   'Opt-in PostgreSQL adversarial security review: GUC spoofing blocked, HMAC+DB-truth enforced, all 27 tables isolated',
-  { skip: hasDbEnv ? false : 'Set SAMGROVE_RUN_POSTGRES_INTEGRATION=true plus a dedicated test database URL and CA path to opt in' },
+  { skip: hasDbEnv ? false : 'Set SAMGROVE_RUN_POSTGRES_INTEGRATION=true with a dedicated test database URL and CA path, or use the loopback-only local test runner' },
   async (t) => {
-    const testConnection = loadSupabasePgConnection(
-      process.env.SAMGROVE_RLS_TEST_DATABASE_URL!,
-      process.env.SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH!
-    );
+    const testConnection = resolveRlsTestConnection();
     const tempClient = new Client({
       connectionString: testConnection.connectionString,
       ssl: testConnection.ssl,

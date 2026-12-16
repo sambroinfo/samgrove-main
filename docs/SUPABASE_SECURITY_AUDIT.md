@@ -69,3 +69,30 @@ The baseline revokes schema usage and table/sequence defaults for `anon`, `authe
 7. Only after review and a separate explicit operator approval may production migrations be considered.
 
 Keep `SAMGROVE_RLS_ENFORCED=false` until all gates pass.
+
+
+## Verification update — 2026-12-17
+
+This update supersedes the earlier audit statements that the migrations and application database tests had not yet been exercised.
+
+### Verified locally
+
+- A disposable local PostgreSQL 17 rehearsal database passed the runner's baseline check: 27 public tables, 27 FORCE-RLS tables, the required security functions, and the dedicated roles were present.
+- Local migrations `0002` through `0006` applied successfully in order. The runner verified SECURITY DEFINER ownership/search_path, runtime role flags, and the nonce-claim EXECUTE grant.
+- The local app database test run completed with **39 passed, 0 failed, 1 skipped**. The `system_seed` runtime-denial test and the licensing lifecycle and owner-bootstrap database tests passed. The single skipped test was the separate adversarial RLS review because it previously required a Supabase CA/TLS connection.
+- Static checks after adding a loopback-only adversarial test mode: PowerShell 5.1 parser passed, TypeScript lint passed, the offline test suite passed (36 passed, 0 failed, 4 intentionally skipped without database opt-ins), and `git diff --check` passed.
+- Added `scripts/run-local-rls-adversarial-tests.ps1`. It has not yet been executed; it performs read-only preflight and uses only temporary PostgreSQL objects on a loopback connection.
+
+### Hosted target and deployment status
+
+- The Supabase project remains unchanged: read-only inspection on 2026-12-17 found **0 public tables and 0 recorded migrations**. Security and performance advisor queries returned no lints for the currently empty application schema; this does not validate the SAMGROVE migrations.
+- The Vercel Preview deployment for `phase-01-completion` at commit `38864de0428475a349f3e5dddd15010f7d4f01b5` is `READY`. Its build log also contains a TypeScript diagnostic, `TS2688: Cannot find type definition file for 'node'`; investigate and clear this diagnostic before calling the deployment fully verified.
+- The Vercel project does not yet have the SAMGROVE runtime/migration connection variables (`DATABASE_RUNTIME_URL`, `DATABASE_MIGRATION_URL`, `DATABASE_SSL_CA_PATH`) provisioned for the preview branch. The API therefore remains intentionally fail-closed when database-backed routes are called.
+
+### Remaining gates
+
+1. Run `scripts/run-local-rls-adversarial-tests.ps1` and require the adversarial RLS review to pass with no skipped PostgreSQL security test.
+2. Resolve the Vercel TypeScript diagnostic and verify Preview API routes using an authorized, protected-preview test path.
+3. Complete a separate hosted Supabase-compatible PostgreSQL 17 rehearsal with verified CA TLS, including concurrency/replay and rollback checks plus role/ACL/advisor review.
+4. Provision dedicated runtime credentials and the private RLS HMAC secret only after the rehearsal is approved; keep them in the deployment secret store, never in Git or chat.
+5. The production Supabase project must remain untouched until the above gates are reviewed and a separate explicit operator approval is recorded. Do not set `SAMGROVE_RLS_ENFORCED=true` in production before then.

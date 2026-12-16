@@ -69,7 +69,25 @@ The PostgreSQL adversarial integration test no longer activates merely because `
 - `SAMGROVE_RLS_TEST_DATABASE_URL`
 - `SAMGROVE_RLS_TEST_DATABASE_SSL_CA_PATH`
 
-The owner-bootstrap and licensing E2E database tests also require `SAMGROVE_RUN_APP_DB_TESTS=true`, `SAMGROVE_APP_TEST_DATABASE_URL`, and `SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH`. The tests temporarily map those explicitly named test-only values into the app connection settings before importing the server modules. They are skipped by default, even if an admin `DATABASE_URL`, production `DATABASE_RUNTIME_URL`, or legacy `SQL_*` settings are present. Use a dedicated disposable/rehearsal database, not the production Supabase project. The ordinary `npm test` suite should remain offline with respect to Supabase unless the explicit opt-in variables are set.
+The owner-bootstrap and licensing E2E database tests also require `SAMGROVE_RUN_APP_DB_TESTS=true`, `SAMGROVE_APP_TEST_DATABASE_URL`, and `SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH`. The tests temporarily map those explicitly named test-only values into the app connection settings before importing the server modules. They are skipped by default, even if an admin `DATABASE_URL`, production `DATABASE_RUNTIME_URL`, or legacy `SQL_*` settings are present. Use a dedicated disposable/rehearsal database, not the production Supabase project. The ordinary `bun run test` suite should remain offline with respect to Supabase unless the explicit opt-in variables are set.
+
+### Loopback-only local adversarial test runner
+
+After the disposable local PostgreSQL 17 database has the 27-table baseline, FORCE RLS, and migration 0006 installed, run:
+
+```powershell
+.\scripts\run-local-rls-adversarial-tests.ps1
+```
+
+This runner:
+- accepts only a database name beginning with `samgrove_rls_rehearsal_` and a loopback host;
+- prompts for the local PostgreSQL administrator password as a hidden secure input;
+- verifies 27 tables, 27 FORCE-RLS tables, and the migration 0006 nonce-claim function before starting;
+- enables the adversarial test's non-TLS connection mode only for `127.0.0.1`, `localhost`, or `::1`;
+- creates its fixtures in the test connection's temporary schema and does not apply migrations or persist application data;
+- restores the previous process environment and disposes the secure password object.
+
+This local-only mode is not a substitute for the separate hosted Supabase-compatible PostgreSQL 17 rehearsal using verified CA TLS.
 
 ## Migration and rollout gate
 
