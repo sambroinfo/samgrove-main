@@ -1,4 +1,4 @@
-# Supabase Compatibility & Security Audit
+﻿# Supabase Compatibility & Security Audit
 
 **Repository:** `sambroinfo/samgrove-main`  
 **Audited ref:** `feature/supabase-postgres-connection`  
@@ -34,34 +34,34 @@ Read-only inspection confirmed that the target database initially had no SAMGROV
 
 ## Remaining blockers before any production migration
 
-### Blocker — Changes have not yet been executed in a disposable rehearsal
+### Blocker â€” Changes have not yet been executed in a disposable rehearsal
 
 The repository connector can commit the source changes, but it has not run the project's Windows PowerShell/npm environment. The new TypeScript tests and migration SQL have not yet been executed against a disposable PostgreSQL 17 instance. No production DDL is authorized by this audit.
 
-### Blocker — Runtime password and secret provisioning are still operator steps
+### Blocker â€” Runtime password and secret provisioning are still operator steps
 
 The migration deliberately does not contain a password. The `samgrove_app_runtime` password must be provisioned securely after migration rehearsal, and the resulting URL stored as `DATABASE_RUNTIME_URL`. The HMAC context secret must be securely provisioned in the server environment and private signing-secret table.
 
-### High — Standalone transaction-context nonce claim is implemented but not yet rehearsed
+### High â€” Standalone transaction-context nonce claim is implemented but not yet rehearsed
 
 Migration 0006 adds claim_tx_context_nonce, which validates and commits each signed context nonce through a standalone autocommit RPC before withTenantDb opens the protected business transaction. The transaction gatekeeper now requires that committed claim. A business-transaction rollback can no longer restore the nonce. This fix is source-complete but remains unverified against disposable PostgreSQL 17; replay-race and rollback tests are still required before enabling SAMGROVE_RLS_ENFORCED.
 
-### High — Validate SECURITY DEFINER owner transfer on hosted Supabase
+### High â€” Validate SECURITY DEFINER owner transfer on hosted Supabase
 
 The new migration creates `samgrove_security_owner` as NOLOGIN + BYPASSRLS, grants it only the required database-truth/private-state privileges, and transfers the eight SECURITY DEFINER functions to it. This is materially narrower than leaving those functions owned by the general `postgres` role, but hosted Supabase role-creation and ownership-transfer behavior must be verified on a disposable project before production.
 
-### High — Supabase API access is intentionally disabled for SAMGROVE public schema
+### High â€” Supabase API access is intentionally disabled for SAMGROVE public schema
 
 The baseline revokes schema usage and table/sequence defaults for `anon`, `authenticated`, and `service_role`. This matches the current Express + Firebase architecture. Any future browser-side Supabase Data API feature must introduce explicit grants and matching RLS policies in a separate reviewed change.
 
-### Medium — Historical Phase 01 documentation
+### Medium â€” Historical Phase 01 documentation
 
 `docs/PHASE_01_ARCHITECTURE.md` records the earlier Cloud SQL deployment and 18-table snapshot. That information is retained as historical context and now explicitly distinguishes the new Supabase target; the current schema contains 27 tables.
 
 ## Required next gates
 
 1. Run `npm test` and `npm run lint` in the repository's supported Windows environment.
-2. Rehearse migrations 0000 → 0001 → 0002 → 0003 → 0004 → 0005 → 0006 on a disposable Supabase-compatible PostgreSQL 17 database using the postgres migration identity.
+2. Rehearse migrations 0000 â†’ 0001 â†’ 0002 â†’ 0003 â†’ 0004 â†’ 0005 â†’ 0006 on a disposable Supabase-compatible PostgreSQL 17 database using the postgres migration identity.
 3. Verify the exact role attributes, membership graph, function owners, function EXECUTE ACLs, schema/table/sequence ACLs, and all 27 RLS policies.
 4. Test tenant A/B isolation, platform-owner and licensing modes, signed user sync, GUC spoofing, forged signatures, expired signatures, replay races, and transaction rollback.
 5. Verify migration 0006 nonce claim behavior under concurrent replay and business-transaction rollback.
@@ -71,7 +71,7 @@ The baseline revokes schema usage and table/sequence defaults for `anon`, `authe
 Keep `SAMGROVE_RLS_ENFORCED=false` until all gates pass.
 
 
-## Verification update — 2026-12-17
+## Verification update â€” 2026-12-17
 
 This update supersedes the earlier audit statements that the migrations and application database tests had not yet been exercised.
 
@@ -97,3 +97,32 @@ This update supersedes the earlier audit statements that the migrations and appl
 3. Complete a separate hosted Supabase-compatible PostgreSQL 17 rehearsal with verified CA TLS, including concurrency/replay and rollback checks plus role/ACL/advisor review.
 4. Provision dedicated runtime credentials and the private RLS HMAC secret only after the rehearsal is approved; keep them in the deployment secret store, never in Git or chat.
 5. The production Supabase project must remain untouched until the above gates are reviewed and a separate explicit operator approval is recorded. Do not set `SAMGROVE_RLS_ENFORCED=true` in production before then.
+
+## Verification update â€” 2026-12-17 (latest Phase 01 checkpoint)
+
+This section supersedes earlier statements in this audit that the local adversarial runner had not yet been executed.
+
+### Latest local verification
+
+- `scripts/Verify-StagingRlsReadiness.ps1`: **33 checks evaluated, 0 failures**. Native Windows PowerShell 5.1 parser, ASCII/no-BOM checks, 66 isolated parser/environment/redaction/native-command test groups, Node syntax/dependency resolution, offline tests, and TypeScript checks passed. The script confirmed `SAMGROVE_RLS_ENFORCED` is unset in the current process.
+- `bun run lint`: passed.
+- `bun run test`: **42 tests, 38 passed, 0 failed, 4 skipped**. The four skipped cases are opt-in local application-database and PostgreSQL integration tests; they do not run in the offline suite by design.
+- `bun run build`: passed. The initial JS bundle is approximately 375 KB (118 KB gzip); the deferred 3D hero chunk is approximately 566 KB (142 KB gzip) and still emits the existing chunk-size warning.
+- `scripts/run-local-app-db-tests.ps1` previously completed against the disposable local PostgreSQL 17 rehearsal database with **39 passed, 0 failed, 1 skipped**.
+- `scripts/run-local-rls-adversarial-tests.ps1` completed with **47 tests: 44 passed, 0 failed, 3 skipped**. All adversarial phases passed, including direct GUC spoof rejection, signed-context forgery/expiry/replay rejection, tenant and licensing boundaries, pooled transaction-context cleanup after COMMIT/ROLLBACK, and tenant-role scope checks.
+- `git diff --check` passed; branch HEAD was synced with `origin/phase-01-completion` at commit `4141587f321b5262fea7396087ddd42311f6e602` before this documentation-only checkpoint update.
+
+### Latest Preview and Supabase observations
+
+- Vercel Preview deployment for `phase-01-completion` at commit `4141587f321b5262fea7396087ddd42311f6e602` is **READY**. The public website renders its four product specifications and provisioning enquiry form.
+- The Preview branch currently has **no environment variables configured**. Preview SSO protection also prevents unauthenticated command-line API smoke tests; an SSO HTML response is not treated as an API result. The local Vercel handler health route was independently exercised and returned HTTP 200 with `api: ok`, `database: not_configured`, and `status: degraded`, as expected without a runtime URL.
+- Read-only inspection of the target Supabase project (`samgrove-main`) confirms PostgreSQL 17.12, **0 public application tables**, and **0 migration journal tables**. Security and performance advisor queries returned no lints for this currently empty schema; this does not validate the SAMGROVE migrations.
+- No production schema, roles, policies, migrations, or data have been changed.
+
+### Remaining Phase 01 blockers
+
+1. Complete a separate hosted Supabase-compatible PostgreSQL 17 rehearsal with verified CA TLS, including concurrent nonce replay, rollback, SECURITY DEFINER ownership/ACL, role graph, and all 27-table RLS checks. The local PostgreSQL rehearsal is valuable but does not replace this hosted compatibility gate.
+2. After that rehearsal is reviewed, provision the dedicated runtime login and private RLS HMAC secret through secure operator workflows; then configure only the Preview branch's Vercel secrets and perform authenticated API/database smoke tests.
+3. Review the hosted rehearsal and Preview evidence before any production migration. Keep the production Supabase project untouched and keep `SAMGROVE_RLS_ENFORCED` disabled until a separate explicit production approval is recorded.
+
+Phase 01 remains **In Progress**. Do not promote the Preview deployment or merge this branch into `main` as part of this checkpoint.
