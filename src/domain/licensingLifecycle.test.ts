@@ -33,15 +33,17 @@ import {
   type LicenseRecordInput,
 } from './licensingRules.ts';
 
-let db: typeof import('../db/index.ts').db;
-let pool: typeof import('../db/index.ts').pool;
+let fixtureDb: typeof import('../db/index.ts').db;
+let runtimePool: typeof import('../db/index.ts').pool;
+let fixturePool: import('pg').Pool;
+let dbConnectionsReady = false;
 let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
 let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
 let hashLicenseKey: typeof import('../server/licensingSecurity.ts').hashLicenseKey;
 
 const hasAppDbTest =
   process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
-  Boolean(process.env.SAMGROVE_APP_TEST_DATABASE_URL && process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH);
+  Boolean(process.env.SAMGROVE_APP_TEST_RUNTIME_DATABASE_URL && process.env.SAMGROVE_APP_TEST_FIXTURE_DATABASE_URL);
 
 // -----------------------------------------------------------------------------
 // 1. Pure Domain Logic Tests (No DB / Network)
@@ -266,27 +268,35 @@ async function apiFetch(
 before(async () => {
   if (!hasAppDbTest) return;
 
-  const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
-  const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+  const connections = (await import('../db/localTestConnections.ts')).createLocalAppDbTestConnections();
+  const previousEnv = new Map<string, string | undefined>();
+  for (const key of [...Object.keys(connections.runtimeEnv), 'DATABASE_RUNTIME_URL', 'DATABASE_SSL_CA_PATH', 'DATABASE_URL', 'DATABASE_MIGRATION_URL']) {
+    previousEnv.set(key, process.env[key]);
+  }
   try {
-    process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_APP_TEST_DATABASE_URL!;
-    process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH!;
+    Object.assign(process.env, connections.runtimeEnv);
+    for (const key of ['DATABASE_RUNTIME_URL', 'DATABASE_SSL_CA_PATH', 'DATABASE_URL', 'DATABASE_MIGRATION_URL']) delete process.env[key];
     const [databaseModule, routesModule, seedModule, securityModule] = await Promise.all([
       import('../db/index.ts'),
       import('../server/routes.ts'),
       import('../server/seedData.ts'),
       import('../server/licensingSecurity.ts'),
     ]);
-    db = databaseModule.db;
-    pool = databaseModule.pool;
+    fixtureDb = connections.fixtureDb;
+    fixturePool = connections.fixturePool;
+    runtimePool = databaseModule.pool;
+    dbConnectionsReady = true;
     createApiRouter = routesModule.createApiRouter;
     ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
     hashLicenseKey = securityModule.hashLicenseKey;
+  } catch (error) {
+    await connections.fixturePool.end();
+    throw error;
   } finally {
-    if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
-    else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
-    if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
-    else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 
   await ensurePlatformSeeded();
@@ -325,14 +335,14 @@ before(async () => {
   const viewerUid = `test-viewer-${runSuffix}`;
   ctx.createdUserUids.push(ownerUid, officerUid, adminUid, viewerUid);
 
-  const [primaryTenant] = await db
+  const [primaryTenant] = await fixtureDb
     .select()
     .from(tenants)
     .where(eq(tenants.slug, 'samgrove-primary'))
     .limit(1);
   assert.ok(primaryTenant, 'Primary SAMGROVE tenant must be seeded');
 
-  const [extTenant] = await db
+  const [extTenant] = await fixtureDb
     .insert(tenants)
     .values({
       slug: `test-ext-co-${runSuffix}`,
@@ -356,23 +366,23 @@ before(async () => {
   ctx.createdTenantIds.push(extTenant.id);
 
   // Seed tenant modules for extTenant so PATCH /tenant/modules/:key finds row
-  await db.execute(
+  await fixtureDb.execute(
     `INSERT INTO tenant_modules (tenant_id, module_key, enabled, config)
      SELECT '${extTenant.id}', key, default_enabled, '{}'::jsonb FROM platform_modules
      ON CONFLICT DO NOTHING`
   );
 
-  await db.insert(users).values([
+  await fixtureDb.insert(users).values([
     { uid: ownerUid, email: `owner-${runSuffix}@samgrove.test`, isPlatformOwner: true, status: 'active' },
     { uid: officerUid, email: `officer-${runSuffix}@samgrove.test`, isPlatformOwner: false, status: 'active' },
     { uid: adminUid, email: `admin-${runSuffix}@ext.test`, isPlatformOwner: false, status: 'active' },
     { uid: viewerUid, email: `viewer-${runSuffix}@ext.test`, isPlatformOwner: false, status: 'active' },
   ]);
 
-  const roleRows = await db.select().from(roles);
+  const roleRows = await fixtureDb.select().from(roles);
   const roleMap = new Map(roleRows.map((r) => [r.slug, r.id]));
 
-  await db.insert(tenantMemberships).values([
+  await fixtureDb.insert(tenantMemberships).values([
     {
       tenantId: primaryTenant.id,
       userUid: ownerUid,
@@ -457,7 +467,7 @@ before(async () => {
 });
 
 after(async () => {
-  if (!hasAppDbTest) return;
+  if (!hasAppDbTest || !dbConnectionsReady) return;
   await new Promise<void>((resolve) => {
     if (ctx.server) ctx.server.close(() => resolve());
     else resolve();
@@ -471,29 +481,30 @@ after(async () => {
 
   // Clean up synthetic test records from the disposable PostgreSQL test database
   if (ctx.createdLicenseIds.length > 0) {
-    await db.delete(companyLicenses).where(inArray(companyLicenses.id, ctx.createdLicenseIds));
+    await fixtureDb.delete(companyLicenses).where(inArray(companyLicenses.id, ctx.createdLicenseIds));
   }
   if (ctx.createdCompanyIds.length > 0) {
-    await db.delete(licensedCompanies).where(inArray(licensedCompanies.id, ctx.createdCompanyIds));
+    await fixtureDb.delete(licensedCompanies).where(inArray(licensedCompanies.id, ctx.createdCompanyIds));
   }
   if (ctx.createdProductIds.length > 0) {
-    await db.delete(softwareProducts).where(inArray(softwareProducts.id, ctx.createdProductIds));
+    await fixtureDb.delete(softwareProducts).where(inArray(softwareProducts.id, ctx.createdProductIds));
   }
   if (ctx.createdTenantIds.length > 0) {
-    await db.delete(tenants).where(inArray(tenants.id, ctx.createdTenantIds));
+    await fixtureDb.delete(tenants).where(inArray(tenants.id, ctx.createdTenantIds));
   }
   if (ctx.createdUserUids.length > 0) {
-    await db.delete(auditLogs).where(inArray(auditLogs.actorUid, ctx.createdUserUids));
-    await db.delete(users).where(inArray(users.uid, ctx.createdUserUids));
+    await fixtureDb.delete(auditLogs).where(inArray(auditLogs.actorUid, ctx.createdUserUids));
+    await fixtureDb.delete(users).where(inArray(users.uid, ctx.createdUserUids));
   }
-  await db
+  await fixtureDb
     .delete(licensingIdempotencyKeys)
     .where(inArray(licensingIdempotencyKeys.idempotencyKey, ['test-idem-lic-1', 'test-idem-lic-2']));
 
-  await pool.end();
+  await fixturePool.end();
+  await runtimePool.end();
 });
 
-test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with SAMGROVE_APP_TEST_DATABASE_URL and SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH for a disposable database' : false }, async () => {
+test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, Entitlements, Heartbeat & Updates', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with both local runtime and fixture database URLs for a disposable database' : false }, async () => {
   // -------------------------------------------------------------------------
   // 1. Security & RBAC boundaries
   // -------------------------------------------------------------------------
@@ -604,7 +615,7 @@ test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, 
   assert.equal('licenseKeyHash' in issued.json, false); // never leak hash
 
   // Verify DB does NOT store recoverable plaintext key
-  const [dbLic] = await db
+  const [dbLic] = await fixtureDb
     .select()
     .from(companyLicenses)
     .where(eq(companyLicenses.id, licenseId))
@@ -977,7 +988,7 @@ test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, 
   assert.equal(updateReport.json.recorded, true);
 
   // Expire base updatesUntil in DB and confirm Lifetime usage stays active while updates are denied!
-  await db
+  await fixtureDb
     .update(companyLicenses)
     .set({ updatesUntil: new Date('2020-01-01T00:00:00Z') })
     .where(eq(companyLicenses.id, licenseId));
@@ -1233,7 +1244,7 @@ test('E2E Licensing Lifecycle: RBAC, Key Hashing, Installs, DNS TXT, Transfers, 
       const subUuid = String((subReg.json.installation as { installationUuid: string }).installationUuid);
 
       // Force term expiry in DB and verify restricted_grace_expired + dataRetentionProtected=true
-      await db
+      await fixtureDb
         .update(companyLicenses)
         .set({ expiresAt: new Date('2020-01-01T00:00:00Z') })
         .where(eq(companyLicenses.id, subId));

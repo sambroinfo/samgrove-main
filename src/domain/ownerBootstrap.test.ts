@@ -12,14 +12,16 @@ import {
   resolveOwnerBootstrapFlag,
 } from './ownerBootstrap.ts';
 
-let db: typeof import('../db/index.ts').db;
-let pool: typeof import('../db/index.ts').pool;
+let fixtureDb: typeof import('../db/index.ts').db;
+let runtimePool: typeof import('../db/index.ts').pool;
+let fixturePool: import('pg').Pool;
+let dbConnectionsReady = false;
 let createApiRouter: typeof import('../server/routes.ts').createApiRouter;
 let ensurePlatformSeeded: typeof import('../server/seedData.ts').ensurePlatformSeeded;
 
 const hasAppDbTest =
   process.env.SAMGROVE_RUN_APP_DB_TESTS === 'true' &&
-  Boolean(process.env.SAMGROVE_APP_TEST_DATABASE_URL && process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH);
+  Boolean(process.env.SAMGROVE_APP_TEST_RUNTIME_DATABASE_URL && process.env.SAMGROVE_APP_TEST_FIXTURE_DATABASE_URL);
 
 // -----------------------------------------------------------------------------
 // 1. Pure Unit Tests for Owner Bootstrap & Normalization Rules
@@ -174,25 +176,33 @@ async function callApi(
 before(async () => {
   if (!hasAppDbTest) return;
 
-  const previousRuntimeUrl = process.env.DATABASE_RUNTIME_URL;
-  const previousCaPath = process.env.DATABASE_SSL_CA_PATH;
+  const connections = (await import('../db/localTestConnections.ts')).createLocalAppDbTestConnections();
+  const previousEnv = new Map<string, string | undefined>();
+  for (const key of [...Object.keys(connections.runtimeEnv), 'DATABASE_RUNTIME_URL', 'DATABASE_SSL_CA_PATH', 'DATABASE_URL', 'DATABASE_MIGRATION_URL']) {
+    previousEnv.set(key, process.env[key]);
+  }
   try {
-    process.env.DATABASE_RUNTIME_URL = process.env.SAMGROVE_APP_TEST_DATABASE_URL!;
-    process.env.DATABASE_SSL_CA_PATH = process.env.SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH!;
+    Object.assign(process.env, connections.runtimeEnv);
+    for (const key of ['DATABASE_RUNTIME_URL', 'DATABASE_SSL_CA_PATH', 'DATABASE_URL', 'DATABASE_MIGRATION_URL']) delete process.env[key];
     const [databaseModule, routesModule, seedModule] = await Promise.all([
       import('../db/index.ts'),
       import('../server/routes.ts'),
       import('../server/seedData.ts'),
     ]);
-    db = databaseModule.db;
-    pool = databaseModule.pool;
+    fixtureDb = connections.fixtureDb;
+    fixturePool = connections.fixturePool;
+    runtimePool = databaseModule.pool;
+    dbConnectionsReady = true;
     createApiRouter = routesModule.createApiRouter;
     ensurePlatformSeeded = seedModule.ensurePlatformSeeded;
+  } catch (error) {
+    await connections.fixturePool.end();
+    throw error;
   } finally {
-    if (previousRuntimeUrl === undefined) delete process.env.DATABASE_RUNTIME_URL;
-    else process.env.DATABASE_RUNTIME_URL = previousRuntimeUrl;
-    if (previousCaPath === undefined) delete process.env.DATABASE_SSL_CA_PATH;
-    else process.env.DATABASE_SSL_CA_PATH = previousCaPath;
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 
   await ensurePlatformSeeded();
@@ -220,10 +230,10 @@ before(async () => {
       resolve();
     });
   });
-});;
+});
 
 after(async () => {
-  if (!hasAppDbTest) return;
+  if (!hasAppDbTest || !dbConnectionsReady) return;
   await new Promise<void>((resolve) => {
     if (state.server) state.server.close(() => resolve());
     else resolve();
@@ -233,22 +243,23 @@ after(async () => {
   else process.env.PLATFORM_OWNER_EMAIL = state.prevOwnerEmail;
 
   if (state.createdUids.length > 0) {
-    await db.delete(tenantMemberships).where(inArray(tenantMemberships.userUid, state.createdUids));
-    await db.delete(users).where(inArray(users.uid, state.createdUids));
+    await fixtureDb.delete(tenantMemberships).where(inArray(tenantMemberships.userUid, state.createdUids));
+    await fixtureDb.delete(users).where(inArray(users.uid, state.createdUids));
   }
   if (state.createdTenantIds.length > 0) {
-    await db.delete(tenants).where(inArray(tenants.id, state.createdTenantIds));
+    await fixtureDb.delete(tenants).where(inArray(tenants.id, state.createdTenantIds));
   }
-  await pool.end();
+  await fixturePool.end();
+  await runtimePool.end();
 });
 
-test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with SAMGROVE_APP_TEST_DATABASE_URL and SAMGROVE_APP_TEST_DATABASE_SSL_CA_PATH for a disposable database' : false }, async () => {
+test('Platform Owner bootstrap security across empty owners table, unverified emails, late config, escalation attempts, and owner preservation', { skip: !hasAppDbTest ? 'Set SAMGROVE_RUN_APP_DB_TESTS=true with both local runtime and fixture database URLs for a disposable database' : false }, async () => {
   const runId = crypto.randomBytes(4).toString('hex');
 
   // 1 & 2 & 3. Empty owners table + no PLATFORM_OWNER_EMAIL -> arbitrary first user MUST NOT become owner
   delete process.env.PLATFORM_OWNER_EMAIL;
 
-  const ownersBefore = await db
+  const ownersBefore = await fixtureDb
     .select({ uid: users.uid })
     .from(users)
     .where(eq(users.isPlatformOwner, true));
@@ -274,7 +285,7 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
 
   // If the table started with 0 owners, confirm it still has 0 owners after first arbitrary login
   if (ownersBefore.length === 0) {
-    const ownersAfterFirst = await db
+    const ownersAfterFirst = await fixtureDb
       .select({ uid: users.uid })
       .from(users)
       .where(eq(users.isPlatformOwner, true));
@@ -382,7 +393,7 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
   );
 
   // 8. Tenant admin attempting privilege escalation via tenant/platform/licensing endpoints
-  const [extTenant] = await db
+  const [extTenant] = await fixtureDb
     .insert(tenants)
     .values({
       slug: `boot-ext-${runId}`,
@@ -405,19 +416,19 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
     .returning();
   state.createdTenantIds.push(extTenant.id);
 
-  const roleRows = await db.select().from(roles);
+  const roleRows = await fixtureDb.select().from(roles);
   const tenantAdminRole = roleRows.find((r) => r.slug === 'tenant_admin');
   assert.ok(tenantAdminRole);
 
   const tenantAdminUid = `boot-tadmin-${runId}`;
   state.createdUids.push(tenantAdminUid);
-  await db.insert(users).values({
+  await fixtureDb.insert(users).values({
     uid: tenantAdminUid,
     email: `tadmin-${runId}@ext.test`,
     isPlatformOwner: false,
     status: 'active',
   });
-  await db.insert(tenantMemberships).values({
+  await fixtureDb.insert(tenantMemberships).values({
     tenantId: extTenant.id,
     userUid: tenantAdminUid,
     roleId: tenantAdminRole.id,
@@ -453,7 +464,7 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
   assert.equal((await callApi('/licensing/admin/overview', { token: tAdminTok })).status, 403);
 
   // Confirm DB record remains isPlatformOwner = false
-  const [tAdminDb] = await db
+  const [tAdminDb] = await fixtureDb
     .select()
     .from(users)
     .where(eq(users.uid, tenantAdminUid))
@@ -462,7 +473,7 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
 
   // Licensing officer has licensing:read/manage, but must NOT get isPlatformOwner or /api/platform/* access
   const officerRole = roleRows.find((r) => r.slug === 'licensing_officer');
-  const [primaryTenant] = await db
+  const [primaryTenant] = await fixtureDb
     .select()
     .from(tenants)
     .where(eq(tenants.slug, 'samgrove-primary'))
@@ -471,13 +482,13 @@ test('Platform Owner bootstrap security across empty owners table, unverified em
 
   const officerUid = `boot-officer-${runId}`;
   state.createdUids.push(officerUid);
-  await db.insert(users).values({
+  await fixtureDb.insert(users).values({
     uid: officerUid,
     email: `officer-${runId}@samgrove.test`,
     isPlatformOwner: false,
     status: 'active',
   });
-  await db.insert(tenantMemberships).values({
+  await fixtureDb.insert(tenantMemberships).values({
     tenantId: primaryTenant.id,
     userUid: officerUid,
     roleId: officerRole.id,
