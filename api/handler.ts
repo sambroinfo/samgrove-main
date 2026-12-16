@@ -14,8 +14,6 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
-// Keep liveness independent from database configuration. This endpoint is
-// intentionally available even while the Supabase runtime role is being provisioned.
 const health = (_req: express.Request, res: express.Response) => {
   const databaseConfigured = Boolean(process.env.DATABASE_RUNTIME_URL?.trim());
   res.status(200).json({
@@ -27,10 +25,25 @@ const health = (_req: express.Request, res: express.Response) => {
   });
 };
 
-app.get(['/api/health', '/health'], health);
-
 async function dispatchApi(req: express.Request, res: express.Response, next: express.NextFunction) {
   try {
+    const incoming = new URL(req.url, 'https://vercel.internal');
+    const route = incoming.searchParams.get('route') ?? '';
+    const forwardedQuery = new URLSearchParams(incoming.searchParams);
+    forwardedQuery.delete('route');
+
+    if (route === 'health') {
+      health(req, res);
+      return;
+    }
+
+    const normalizedPath = route
+      .split('/')
+      .filter(Boolean)
+      .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
+      .join('/');
+    req.url = '/' + normalizedPath + (forwardedQuery.size ? '?' + forwardedQuery.toString() : '');
+
     apiRouterPromise ??= import('../src/server/routes.ts');
     const { apiRouter } = await apiRouterPromise;
     apiRouter(req, res, next);
@@ -43,8 +56,8 @@ async function dispatchApi(req: express.Request, res: express.Response, next: ex
   }
 }
 
-// The Vercel catch-all can expose the original /api prefix or a stripped path
-// depending on the local emulator. Support both while keeping one router.
+// Rewrites send /api/* to /api/handler?route=*. Mount both forms so the
+// handler also works in local emulators that strip the /api prefix.
 app.use('/api', dispatchApi);
 app.use(dispatchApi);
 
