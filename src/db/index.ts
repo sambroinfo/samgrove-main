@@ -7,6 +7,7 @@ import {
   isInsideTenantDbTransaction,
   isSignedRlsEnforced,
   registerDefaultDbExecutor,
+  registerSignedContextNonceClaimer,
   withTenantDb,
   type TenantDbContext,
   type WithTenantDbOptions,
@@ -30,6 +31,12 @@ export const createPool = () => {
 const pool = createPool();
 export const db = drizzle(pool, { schema });
 registerDefaultDbExecutor(db);
+registerSignedContextNonceClaimer(async (signed) => {
+  await pool.query(
+    "SELECT samgrove_security.claim_tx_context_nonce($1::text, $2::text, $3::text, $4::bigint, $5::text, $6::text)",
+    [signed.mode, signed.tenantId, signed.userUid, signed.issuedAtEpoch, signed.nonce, signed.signature]
+  );
+});
 
 export { pool, getDb, withTenantDb, isInsideTenantDbTransaction, isSignedRlsEnforced };
 export type { TenantDbContext, WithTenantDbOptions };

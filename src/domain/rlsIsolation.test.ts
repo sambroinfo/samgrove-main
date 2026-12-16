@@ -121,6 +121,26 @@ test('resolvePgLocalSettings and resolveSignedTxContextParams reject invalid inp
       TEST_SIGNING_SECRET
     )
   );
+  assert.throws(
+    () =>
+      resolveSignedTxContextParams(
+        { mode: 'tenant_scoped', tenantId: TENANT_A_ID, userUid: ALICE_UID },
+        TEST_SIGNING_SECRET,
+        1700000000,
+        'not-a-valid-nonce'
+      ),
+    /nonce must be 16 bytes/
+  );
+  assert.throws(
+    () =>
+      signUserSyncPayload(
+        { uid: 'firebase-uid', email: 'test@example.com', displayName: 'Test', grantOwner: false },
+        TEST_SIGNING_SECRET,
+        1700000000,
+        'not-a-valid-nonce'
+      ),
+    /nonce must be 16 bytes/
+  );
 });
 
 test('signUserSyncPayload binds email and display name into an unambiguous UTF-8 HMAC', () => {
@@ -155,6 +175,51 @@ test('signUserSyncPayload binds email and display name into an unambiguous UTF-8
     signUserSyncPayload({ ...base, displayName: 'Tampered Name' }, TEST_SIGNING_SECRET, 1700000000, '00112233445566778899aabbccddeeff').signature,
     proof.signature
   );
+});
+
+test('signed user-sync hardening rejects NULL proof fields and uses a standalone autocommit RPC', () => {
+  const migration = fs.readFileSync(
+    path.join(ROOT_DIR, 'drizzle/0004_auth_sync_autocommit_hardening.sql'),
+    'utf8'
+  );
+  const contextMigration = fs.readFileSync(
+    path.join(ROOT_DIR, 'drizzle/0005_tx_context_timestamp_validation.sql'),
+    'utf8'
+  );
+  const baselineRls = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0001_rls_policies.sql'), 'utf8');
+  const authMiddleware = fs.readFileSync(path.join(ROOT_DIR, 'src/server/authMiddleware.ts'), 'utf8');
+  const signedBranch = authMiddleware
+    .split("const user = isSignedRlsEnforced()")[1]
+    ?.split(": await withTenantDb")[0] ?? '';
+
+  assert.match(migration, /p_grant_owner IS NULL OR p_issued_at_epoch IS NULL/);
+  assert.match(migration, /p_issued_at_epoch < v_now_epoch - 60/);
+  assert.match(migration, /p_issued_at_epoch > v_now_epoch \+ 60/);
+  assert.match(migration, /p_nonce !~ '\^\[0-9a-f\]\{32\}\$'/);
+  assert.match(migration, /p_signature !~ '\^\[0-9a-f\]\{64\}\$'/);
+  assert.match(migration, /EXCEPTION WHEN unique_violation/);
+  assert.match(migration, /REVOKE ALL ON FUNCTION samgrove_security\.sync_authenticated_user/);
+  assert.match(contextMigration, /p_mode IS NULL OR p_mode NOT IN/);
+  assert.match(contextMigration, /p_issued_at_epoch IS NULL OR p_nonce IS NULL/);
+  assert.match(contextMigration, /p_issued_at_epoch < v_now_epoch - 60/);
+  assert.match(contextMigration, /p_issued_at_epoch > v_now_epoch \+ 60/);
+  assert.match(contextMigration, /REVOKE ALL ON FUNCTION samgrove_security\.authorize_tx_context/);
+  assert.match(baselineRls, /p_mode IS NULL OR p_mode NOT IN/);
+  assert.match(baselineRls, /p_issued_at_epoch IS NULL OR p_nonce IS NULL/);
+  assert.match(signedBranch, /pool\.query</);
+  assert.doesNotMatch(signedBranch, /withTenantDb/);
+  assert.match(authMiddleware, /Do not wrap this RPC in withTenantDb\(\)/);
+});
+
+test('signed RLS context nonce is committed before the protected transaction', () => {
+  const migration = fs.readFileSync(path.join(ROOT_DIR, 'drizzle/0006_tx_context_nonce_autocommit.sql'), 'utf8');
+  const tenantDb = fs.readFileSync(path.join(ROOT_DIR, 'src/db/tenantDb.ts'), 'utf8');
+  const dbIndex = fs.readFileSync(path.join(ROOT_DIR, 'src/db/index.ts'), 'utf8');
+  assert.match(migration, /CREATE OR REPLACE FUNCTION samgrove_security\.claim_tx_context_nonce/);
+  assert.match(migration, /INSERT INTO samgrove_security\.used_nonces/);
+  assert.match(migration, /nonce was not claimed or has expired/);
+  assert.match(tenantDb, /await claimNonce\(signed\);\s*return targetDb\.transaction/);
+  assert.match(dbIndex, /pool\.query\([\s\S]*claim_tx_context_nonce/);
 });
 
 test('resolveSignedTxContextParams generates deterministic HMAC-SHA256 signatures', () => {
@@ -265,6 +330,7 @@ test(
       application_name: 'samgrove-rls-isolated-integration-test',
     });
     await tempClient.connect();
+    await tempClient.query('SET search_path = pg_temp, pg_catalog, public');
     const tempDb = drizzle(tempClient, { schema }) as unknown as SchemaDatabase;
 
     try {
@@ -1174,7 +1240,7 @@ test(
         await assert.rejects(
           () =>
             tempClient.query(
-              `SELECT pg_temp.authorize_tx_context('platform_owner', '', '${OWNER_UID}', ${nowEpoch}::bigint, 'forgednonce0123456789', '${'a'.repeat(64)}')`
+              `SELECT pg_temp.authorize_tx_context('platform_owner', '', '${OWNER_UID}', ${nowEpoch}::bigint, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${'a'.repeat(64)}')`
             ),
           (err) => extractPgErrorCode(err) === '42501'
         );
@@ -1184,7 +1250,7 @@ test(
           { mode: 'platform_owner', userUid: OWNER_UID, isPlatformOwner: true },
           TEST_SIGNING_SECRET,
           nowEpoch - 300,
-          'expirednonce0123456789'
+          'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
         );
         await assert.rejects(
           () =>
@@ -1203,7 +1269,7 @@ test(
         );
 
         // Replay nonce attack
-        const replayNonce = 'replaynonce0123456789abcdef';
+        const replayNonce = 'cccccccccccccccccccccccccccccccc';
         await withTenantDb(
           { mode: 'tenant_scoped', tenantId: TENANT_A_ID, userUid: ALICE_UID },
           async (tx) => {

@@ -42,7 +42,7 @@ See `.env.example`:
 
 ## 4. Phase 01–06 Implementation Checklist
 
-- [x] **Phase 01:** Architecture, PostgreSQL schema, Firebase Auth + RBAC, Platform Owner Console, SAMGROVE Primary Tenant Dashboard, Public Website + 3D Hero, product catalog, Central Licensing Authority + Ed25519 JWS Verifier.
+- [ ] **Phase 01 (In Progress):** Modular monolith, 27-table PostgreSQL schema, Firebase Auth + RBAC, Platform Owner Console, SAMGROVE Primary Tenant Dashboard, public website + 3D hero, four flagship product specifications, and Ed25519 Central Licensing Authority. Completion still requires production API routing, dedicated runtime-secret provisioning, a disposable PostgreSQL 17 migration rehearsal, replay-safe RLS acceptance, and verified production database integration.
 - [ ] **Phase 02:** Theme engine runtime renderer, storefront checkout, physical/digital inventory & order management.
 - [ ] **Phase 03:** Real payment gateway (SSLCommerz / bKash / Stripe), courier booking, multi-vendor & reseller portals.
 - [ ] **Phase 04:** Full CRM pipeline, HRM, double-entry finance/accounting, analytics.

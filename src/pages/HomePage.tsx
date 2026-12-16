@@ -330,7 +330,7 @@ export const HomePage: React.FC = () => {
                     <div>
                       <span className="text-xs text-slate-400">Starting Annual / Hybrid</span>
                       <p className="font-mono text-base font-semibold text-white tabular-nums">
-                        {formatPrice(product.basePricingBdt, product.basePricingUsd)} / mo eq.
+                        {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : formatPrice(product.basePricingBdt, product.basePricingUsd) + ' / mo eq.'}
                       </p>
                     </div>
                     <Link

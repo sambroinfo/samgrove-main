@@ -37,7 +37,12 @@ export function createApiRouter(deps: ApiRouterDeps = {}) {
   const requireAuthMiddleware = createRequireAuth(deps.verifyIdToken);
   const resolveTxtFn: ResolveTxtFn = deps.resolveTxt ?? ((host) => dns.resolveTxt(host));
 
-  // Ensure initial catalog & platform identity exist on first API request (lazy, no boot probe)
+  // Liveness must not depend on PostgreSQL or platform seeding.
+  apiRouter.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok', brand: 'SAMGROVE', parent: 'SR Tech & Communication' });
+  });
+
+  // Ensure initial catalog & platform identity exist on first data request (lazy, no boot probe)
   apiRouter.use(async (_req, res, next) => {
     try {
       await ensurePlatformSeeded();
@@ -53,10 +58,6 @@ export function createApiRouter(deps: ApiRouterDeps = {}) {
   // ============================================================================
   // PUBLIC ROUTES (Corporate Website, Catalog, Inquiries)
   // ============================================================================
-
-  apiRouter.get('/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', brand: 'SAMGROVE', parent: 'SR Tech & Communication' });
-  });
 
   apiRouter.get('/public/catalog', async (_req: Request, res: Response) => {
     try {

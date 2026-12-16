@@ -38,6 +38,10 @@ The Drizzle journal order is:
 1. `0000_baseline_schema.sql`: requires `current_user = postgres`, verifies Supabase API roles exist, and removes `public` schema access plus default table/sequence privileges for `PUBLIC`, `anon`, `authenticated`, and `service_role` before creating application tables. This closes the interval before RLS is enabled.
 2. `0001_rls_policies.sql`: creates the private `samgrove_security` schema, signed transaction context functions, and ENABLE + FORCE RLS policies for all 27 application tables. Nonce records are logged tables; ephemeral transaction context and gatekeeper lock tables remain UNLOGGED.
 3. `0002_least_privilege_runtime_role.sql`: creates the runtime login and a separate NOLOGIN SECURITY DEFINER owner; grants the runtime only the required table/function privileges; removes Supabase Data API role access from the SAMGROVE schemas; configures default privileges and role search path.
+4. 0003_signed_user_sync_payload.sql: binds all mutable Firebase user-sync fields into the signed HMAC payload.
+5. 0004_auth_sync_autocommit_hardening.sql: validates and consumes the user-sync nonce in a standalone autocommit RPC so a later request rollback cannot undo the user-sync claim.
+6. 0005_tx_context_timestamp_validation.sql: hardens signed transaction-context mode, timestamp, nonce, and signature validation.
+7. 0006_tx_context_nonce_autocommit.sql: commits the signed transaction nonce claim through a standalone RPC before opening the protected business transaction; rollback cannot restore the nonce. Disposable PostgreSQL 17 replay/rollback rehearsal is still required before RLS enforcement.
 
 All three migrations must be executed in journal order by the Supabase `postgres` migration identity. Do not run the old Cloud SQL/GCP staging scripts against Supabase. Do not mark migrations applied manually.
 

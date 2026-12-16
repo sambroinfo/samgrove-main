@@ -137,7 +137,7 @@ DECLARE
   v_xid xid8;
   v_authorized boolean := false;
 BEGIN
-  IF p_mode NOT IN (
+  IF p_mode IS NULL OR p_mode NOT IN (
     'tenant_scoped',
     'platform_owner',
     'licensing_authority',
@@ -154,12 +154,13 @@ BEGIN
     RAISE EXCEPTION 'RLS context requires non-empty user_uid' USING ERRCODE = '42501';
   END IF;
 
-  IF p_nonce IS NULL OR pg_catalog.length(p_nonce) < 16 OR p_signature IS NULL OR p_signature !~ '^[0-9a-f]{64}$' THEN
+  IF p_issued_at_epoch IS NULL OR p_nonce IS NULL OR p_nonce !~ '^[0-9a-f]{32}$'
+     OR p_signature IS NULL OR p_signature !~ '^[0-9a-f]{64}$' THEN
     RAISE EXCEPTION 'Malformed RLS context proof' USING ERRCODE = '42501';
   END IF;
 
   v_now_epoch := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.clock_timestamp()))::bigint;
-  IF pg_catalog.abs(v_now_epoch - p_issued_at_epoch) > 60 THEN
+  IF p_issued_at_epoch < v_now_epoch - 60 OR p_issued_at_epoch > v_now_epoch + 60 THEN
     RAISE EXCEPTION 'Expired RLS context proof' USING ERRCODE = '42501';
   END IF;
 

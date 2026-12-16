@@ -3,9 +3,9 @@ import React from 'react';
 const PHASES = [
   {
     phase: 'Phase 01 (Current)',
-    status: 'Implemented',
+    status: 'In Progress',
     scope:
-      'Modular monolith foundation, Cloud SQL PostgreSQL schema (18 tables) + RLS migration, Firebase Auth + RBAC, Platform Owner console, SAMGROVE primary tenant, public website + 3D hero, 4 flagship product specs, and Ed25519 Central Licensing Authority.',
+      'Modular monolith foundation; 27-table PostgreSQL schema and forced RLS policies; Firebase Authentication + database-backed RBAC; Platform Owner console and SAMGROVE primary tenant; public website + 3D hero; four flagship product specifications; and Ed25519 Central Licensing Authority. Production database installation, runtime-secret provisioning, replay-safe RLS acceptance, and live API verification remain open gates.',
   },
   {
     phase: 'Phase 02 (Next)',
@@ -50,7 +50,9 @@ export const ArchitecturePage: React.FC = () => {
           SAMGROVE Phase 01 Architecture
         </h1>
         <p className="mt-3 max-w-3xl text-sm leading-relaxed text-slate-300">
-          Modular monolith built on React, TypeScript, Tailwind CSS, Express, Drizzle ORM, Cloud SQL PostgreSQL, Firebase Authentication, Three.js, and RFC 7515 Ed25519 JWS licensing.
+          Modular monolith built on React 19, TypeScript, Tailwind CSS, Vite, Express, Drizzle ORM,
+          Supabase PostgreSQL 17, Firebase Authentication, Three.js, and Ed25519 JWS licensing.
+          The frontend is hosted on Vercel; the Express API is being wired into Vercel Functions.
         </p>
       </div>
 
@@ -61,13 +63,25 @@ export const ArchitecturePage: React.FC = () => {
           </h2>
           <ul className="mt-4 space-y-3 text-sm leading-relaxed text-slate-300">
             <li>
-              <strong className="text-white">Cloud SQL PostgreSQL + Firebase Auth:</strong> Provisioned directly in Google Cloud SQL (`asia-southeast1`) with Drizzle ORM and Firebase ID Token verification instead of external Supabase hosting, preserving strict relational multi-tenant isolation and Row Level Security.
+              <strong className="text-white">Supabase PostgreSQL 17 + Firebase Auth:</strong>{' '}
+              Drizzle ORM connects through a dedicated NOBYPASSRLS application role with verified
+              CA TLS. Firebase ID tokens are verified server-side; production migrations remain
+              gated until disposable-database rehearsal and security acceptance are complete.
             </li>
             <li>
-              <strong className="text-white">Direct Three.js Engine:</strong> Mounted in an isolated `useRef` container rather than `@react-three/fiber` to avoid React 19 reconciler mismatch and support software-WebGL (`afterDraw`) pacing cleanly.
+              <strong className="text-white">Vercel frontend + Express API:</strong> The Vite SPA
+              remains the frontend build. API routes are exposed through a Node.js function that
+              reuses the existing Express router; API liveness is separate from database readiness.
             </li>
             <li>
-              <strong className="text-white">Honest Domain & SSL Telemetry:</strong> DNS TXT checks execute live via `node:dns/promises`. SSL status remains `not_provisioned` or `pending_infra` until real reverse-proxy TLS termination is attached.
+              <strong className="text-white">Direct Three.js Engine:</strong> Mounted in an
+              isolated useRef container rather than @react-three/fiber to avoid React 19
+              reconciler mismatch and support software-WebGL pacing cleanly.
+            </li>
+            <li>
+              <strong className="text-white">Honest Domain & SSL Telemetry:</strong> DNS TXT checks
+              execute live via node:dns/promises. SSL status remains not_provisioned or
+              pending_infra until real reverse-proxy TLS termination is attached.
             </li>
           </ul>
         </div>
@@ -78,20 +92,31 @@ export const ArchitecturePage: React.FC = () => {
           </h2>
           <ul className="mt-4 space-y-3 text-sm leading-relaxed text-slate-300">
             <li>
-              <strong className="text-white">1. Multi-Tenant Platform Subscription:</strong> Governs tenant access to SAMGROVE SaaS workspaces and the 30 configurable modules.
+              <strong className="text-white">1. Multi-Tenant Platform Subscription:</strong>{' '}
+              Governs tenant access to SAMGROVE SaaS workspaces and the 30 configurable modules.
             </li>
             <li>
-              <strong className="text-white">2. Central Licensing Authority:</strong> Independent cryptographic registry issuing Ed25519 JWS entitlements for Cloud and Self-Hosted installations.
+              <strong className="text-white">2. Central Licensing Authority:</strong> Independent
+              cryptographic registry issuing Ed25519 JWS entitlements for Cloud and Self-Hosted
+              installations.
             </li>
             <li>
-              <strong className="text-white">3. Individual Tenant Business Data:</strong> Logically isolated per `tenant_id` with server-verified memberships; frontend headers are never trusted without DB authorization.
+              <strong className="text-white">3. Individual Tenant Business Data:</strong> Logically
+              isolated per tenant_id with server-verified memberships; frontend headers are never
+              trusted without DB authorization.
             </li>
           </ul>
         </div>
       </div>
 
       <section className="mt-10">
-        <h2 className="font-display text-2xl font-semibold text-white">Incremental Delivery Roadmap</h2>
+        <h2 className="font-display text-2xl font-semibold text-white">
+          Incremental Delivery Roadmap
+        </h2>
+        <p className="mt-2 max-w-3xl text-sm leading-relaxed text-slate-400">
+          Each phase is delivered and accepted in sequence. A phase is marked implemented only
+          after its code, runtime integration, security gates, and verification evidence are complete.
+        </p>
         <div className="mt-4 space-y-3">
           {PHASES.map((item) => (
             <div
@@ -103,9 +128,14 @@ export const ArchitecturePage: React.FC = () => {
                 <p className="mt-1 text-sm text-slate-300">{item.scope}</p>
               </div>
               <span
-                className={`shrink-0 font-mono text-xs font-semibold ${
-                  item.status === 'Implemented' ? 'text-emerald-400' : 'text-slate-400'
-                }`}
+                className={[
+                  'shrink-0 font-mono text-xs font-semibold',
+                  item.status === 'Implemented'
+                    ? 'text-emerald-400'
+                    : item.status === 'In Progress'
+                      ? 'text-amber-300'
+                      : 'text-slate-400',
+                ].join(' ')}
               >
                 {item.status}
               </span>

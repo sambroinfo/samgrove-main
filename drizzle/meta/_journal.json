@@ -22,6 +22,34 @@
       "when": 1765200120000,
       "tag": "0002_least_privilege_runtime_role",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1765200180000,
+      "tag": "0003_signed_user_sync_payload",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1765200240000,
+      "tag": "0004_auth_sync_autocommit_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1765200300000,
+      "tag": "0005_tx_context_timestamp_validation",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1765200360000,
+      "tag": "0006_tx_context_nonce_autocommit",
+      "breakpoints": true
     }
   ]
 }

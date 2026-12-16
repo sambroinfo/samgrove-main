@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
-import { eq, sql } from 'drizzle-orm';
-import { isSignedRlsEnforced, withTenantDb } from '../db/index.ts';
+import { eq } from 'drizzle-orm';
+import { isSignedRlsEnforced, pool, withTenantDb } from '../db/index.ts';
 import { getRlsContextSecret, signUserSyncPayload } from '../db/tenantDb.ts';
 import {
   permissions,
@@ -49,71 +49,78 @@ async function syncAuthenticatedUser(input: SyncUserInput) {
     emailVerified: input.emailVerified,
   });
 
-  // 1. Upsert authenticated user inside explicit auth_lookup transaction.
-  //    When SAMGROVE_RLS_ENFORCED=true, runtime role has SELECT-only on public.users and
-  //    must execute the HMAC-verified SECURITY DEFINER RPC `samgrove_security.sync_authenticated_user`.
-  const user = await withTenantDb({ mode: 'auth_lookup', userUid: input.uid }, async (tx) => {
-    if (isSignedRlsEnforced()) {
-      const secret = getRlsContextSecret();
-      const proof = signUserSyncPayload(
-        {
-          uid: input.uid,
-          email: storedEmail,
-          displayName: resolvedDisplayName,
-          grantOwner: shouldGrantOwner,
-        },
-        secret
-      );
-      const result = await tx.execute(sql`
-        SELECT uid, email, display_name, is_platform_owner, status
-        FROM samgrove_security.sync_authenticated_user(
-          ${input.uid},
-          ${storedEmail},
-          ${resolvedDisplayName},
-          ${shouldGrantOwner},
-          ${proof.issuedAtEpoch}::bigint,
-          ${proof.nonce},
-          ${proof.signature}
-        )
-      `);
-      const row = result.rows[0] as {
-        uid: string;
-        email: string;
-        display_name: string | null;
-        is_platform_owner: boolean;
-        status: string;
-      };
-      return {
-        uid: row.uid,
-        email: row.email,
-        displayName: row.display_name,
-        isPlatformOwner: Boolean(row.is_platform_owner),
-        status: row.status,
-      };
-    }
+  // 1. Upsert the authenticated user.
+  //    The signed SECURITY DEFINER RPC must run as one standalone autocommit statement:
+  //    its nonce claim and user upsert then commit together and cannot be undone by a
+  //    later request-level transaction rollback. Do not wrap this RPC in withTenantDb().
+  const user = isSignedRlsEnforced()
+    ? await (async () => {
+        const secret = getRlsContextSecret();
+        const proof = signUserSyncPayload(
+          {
+            uid: input.uid,
+            email: storedEmail,
+            displayName: resolvedDisplayName,
+            grantOwner: shouldGrantOwner,
+          },
+          secret
+        );
+        const result = await pool.query<{
+          uid: string;
+          email: string;
+          display_name: string | null;
+          is_platform_owner: boolean;
+          status: string;
+        }>(
+          `SELECT uid, email, display_name, is_platform_owner, status
+           FROM samgrove_security.sync_authenticated_user(
+             $1::text, $2::text, $3::text, $4::boolean, $5::bigint, $6::text, $7::text
+           )`,
+          [
+            input.uid,
+            storedEmail,
+            resolvedDisplayName,
+            shouldGrantOwner,
+            proof.issuedAtEpoch,
+            proof.nonce,
+            proof.signature,
+          ]
+        );
+        const row = result.rows[0];
+        if (!row) {
+          throw new Error('Signed user-sync RPC returned no user row.');
+        }
+        return {
+          uid: row.uid,
+          email: row.email,
+          displayName: row.display_name,
+          isPlatformOwner: Boolean(row.is_platform_owner),
+          status: row.status,
+        };
+      })()
+    : await withTenantDb({ mode: 'auth_lookup', userUid: input.uid }, async (tx) => {
+        const upserted = await tx
+          .insert(users)
+          .values({
+            uid: input.uid,
+            email: storedEmail,
+            displayName: resolvedDisplayName,
+            isPlatformOwner: shouldGrantOwner,
+            lastSeenAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: {
+              email: storedEmail,
+              displayName: resolvedDisplayName,
+              lastSeenAt: new Date(),
+              ...(shouldGrantOwner ? { isPlatformOwner: true } : {}),
+            },
+          })
+          .returning();
 
-    const upserted = await tx
-      .insert(users)
-      .values({
-        uid: input.uid,
-        email: storedEmail,
-        displayName: resolvedDisplayName,
-        isPlatformOwner: shouldGrantOwner,
-        lastSeenAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: {
-          email: storedEmail,
-          displayName: resolvedDisplayName,
-          lastSeenAt: new Date(),
-          ...(shouldGrantOwner ? { isPlatformOwner: true } : {}),
-        },
-      })
-      .returning();
-
-    return upserted[0];
-  });
+        return upserted[0];
+      });
 
   // 2. Ensure Platform Owner automatically has membership on SAMGROVE primary tenant
   //    using explicit platform_owner transaction (never available to auth_lookup alone).

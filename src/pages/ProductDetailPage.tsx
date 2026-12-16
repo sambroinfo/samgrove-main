@@ -166,7 +166,7 @@ export const ProductDetailPage: React.FC = () => {
                 </p>
                 <h3 className="mt-1 font-display text-xl font-bold text-white">{plan.name}</h3>
                 <p className="mt-3 font-mono text-2xl font-bold text-white tabular-nums">
-                  {plan.priceUsd === 0 ? 'Free Trial' : formatPrice(plan.priceBdt, plan.priceUsd)}
+                  {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : plan.priceUsd === 0 ? 'Free Trial' : formatPrice(plan.priceBdt, plan.priceUsd)}
                 </p>
                 <dl className="mt-5 space-y-2 border-t border-white/[0.06] pt-4 text-xs text-slate-300">
                   <div className="flex justify-between">

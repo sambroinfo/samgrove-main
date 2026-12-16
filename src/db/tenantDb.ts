@@ -9,6 +9,7 @@ export type SchemaTransaction = Parameters<Parameters<SchemaDatabase['transactio
 export type DbExecutor = SchemaDatabase | SchemaTransaction;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SIGNED_NONCE_REGEX = /^[0-9a-f]{32}$/;
 
 export type TenantDbMode =
   | 'tenant_scoped'
@@ -85,16 +86,24 @@ export interface SignedContextOptions {
   nonce?: string;
 }
 
+export type SignedContextNonceClaimer = (signed: SignedTxContextParams) => Promise<void>;
+
 export interface WithTenantDbOptions {
   executor?: SchemaDatabase;
   signedContext?: SignedContextOptions;
+  claimNonce?: SignedContextNonceClaimer;
 }
 
 const txStorage = new AsyncLocalStorage<DbExecutor>();
 let defaultExecutor: SchemaDatabase | null = null;
+let defaultSignedContextNonceClaimer: SignedContextNonceClaimer | null = null;
 
 export function registerDefaultDbExecutor(database: SchemaDatabase): void {
   defaultExecutor = database;
+}
+
+export function registerSignedContextNonceClaimer(claimer: SignedContextNonceClaimer): void {
+  defaultSignedContextNonceClaimer = claimer;
 }
 
 export function getDb(): DbExecutor {
@@ -262,6 +271,9 @@ export function resolveSignedTxContextParams(
   if (!secret || secret.length < 32) {
     throw new Error('Signed RLS context requires a >= 32 character secret.');
   }
+  if (!SIGNED_NONCE_REGEX.test(nonce)) {
+    throw new Error('Signed RLS context nonce must be 16 bytes encoded as 32 lowercase hexadecimal characters.');
+  }
   const validated = resolvePgLocalSettings(context);
   const canonical = `${context.mode}|${validated.currentTenantId}|${validated.currentUserUid}|${nowEpoch}|${nonce}`;
   const signature = crypto.createHmac('sha256', secret).update(canonical, 'utf8').digest('hex');
@@ -284,6 +296,9 @@ export function signUserSyncPayload(
 ): { issuedAtEpoch: number; nonce: string; signature: string } {
   if (!secret || secret.length < 32) {
     throw new Error('Signed user sync requires a >= 32 character secret.');
+  }
+  if (!SIGNED_NONCE_REGEX.test(nonce)) {
+    throw new Error('User sync nonce must be 16 bytes encoded as 32 lowercase hexadecimal characters.');
   }
   const uid = input.uid;
   const email = input.email;
@@ -310,7 +325,7 @@ export function signUserSyncPayload(
  * Executes database operations inside an explicit PostgreSQL transaction.
  *
  * When SAMGROVE_RLS_ENFORCED=true (or signedContext option is passed), binds context
- * via HMAC-SHA256 + single-use nonce + DB-truth verification inside
+ * via HMAC-SHA256 + standalone committed single-use nonce claim before the transaction, followed by DB-truth verification inside
  * `samgrove_security.authorize_tx_context(...)` (never trusting raw `app.*` GUCs).
  *
  * When running against an un-migrated development DB (`SAMGROVE_RLS_ENFORCED` unset),
@@ -348,6 +363,14 @@ export async function withTenantDb<T>(
       throw new Error(`Invalid authorize function identifier: ${fnName}`);
     }
 
+    // Consume the signed nonce in a standalone autocommit statement before opening
+    // the protected transaction. A later business-transaction rollback cannot
+    // roll back the replay-protection claim.
+    const claimNonce = options.claimNonce ?? defaultSignedContextNonceClaimer;
+    if (!claimNonce) {
+      throw new Error('Signed RLS context requires a registered standalone nonce claimer.');
+    }
+    await claimNonce(signed);
     return targetDb.transaction(async (tx) => {
       await tx.execute(
         sql`SELECT ${sql.raw(fnName)}(${signed.mode}, ${signed.tenantId}, ${signed.userUid}, ${signed.issuedAtEpoch}::bigint, ${signed.nonce}, ${signed.signature})`

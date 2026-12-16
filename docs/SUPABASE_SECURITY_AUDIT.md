@@ -4,7 +4,7 @@
 **Audited ref:** `feature/supabase-postgres-connection`  
 **Target:** Supabase project `samgrove-main` (`ktsvnwivqosdpgkizjzu`, Singapore)  
 **Database:** PostgreSQL 17.12  
-**Audit date:** 2026-12-13
+**Audit date:** 2026-12-16
 
 ## Current verified target state
 
@@ -42,9 +42,9 @@ The repository connector can commit the source changes, but it has not run the p
 
 The migration deliberately does not contain a password. The `samgrove_app_runtime` password must be provisioned securely after migration rehearsal, and the resulting URL stored as `DATABASE_RUNTIME_URL`. The HMAC context secret must be securely provisioned in the server environment and private signing-secret table.
 
-### High — Nonce consumption is still in the protected transaction
+### High — Standalone transaction-context nonce claim is implemented but not yet rehearsed
 
-The logged `used_nonces` table survives crash recovery, but `authorize_tx_context` inserts its nonce in the same transaction as the protected application operation. If that transaction rolls back, the nonce insertion rolls back too. Therefore this is not a strict at-most-once guarantee across aborted transactions. Before enabling `SAMGROVE_RLS_ENFORCED`, redesign nonce claiming so the claim commits independently (or use a separately reviewed replay-protection mechanism) and add a concurrent replay/rollback test.
+Migration 0006 adds claim_tx_context_nonce, which validates and commits each signed context nonce through a standalone autocommit RPC before withTenantDb opens the protected business transaction. The transaction gatekeeper now requires that committed claim. A business-transaction rollback can no longer restore the nonce. This fix is source-complete but remains unverified against disposable PostgreSQL 17; replay-race and rollback tests are still required before enabling SAMGROVE_RLS_ENFORCED.
 
 ### High — Validate SECURITY DEFINER owner transfer on hosted Supabase
 
@@ -61,10 +61,10 @@ The baseline revokes schema usage and table/sequence defaults for `anon`, `authe
 ## Required next gates
 
 1. Run `npm test` and `npm run lint` in the repository's supported Windows environment.
-2. Rehearse migrations 0000 → 0001 → 0002 on a disposable Supabase-compatible PostgreSQL 17 database using the postgres migration identity.
+2. Rehearse migrations 0000 → 0001 → 0002 → 0003 → 0004 → 0005 → 0006 on a disposable Supabase-compatible PostgreSQL 17 database using the postgres migration identity.
 3. Verify the exact role attributes, membership graph, function owners, function EXECUTE ACLs, schema/table/sequence ACLs, and all 27 RLS policies.
 4. Test tenant A/B isolation, platform-owner and licensing modes, signed user sync, GUC spoofing, forged signatures, expired signatures, replay races, and transaction rollback.
-5. Resolve the nonce rollback caveat.
+5. Verify migration 0006 nonce claim behavior under concurrent replay and business-transaction rollback.
 6. Run Supabase security/performance advisors against the rehearsal project.
 7. Only after review and a separate explicit operator approval may production migrations be considered.
 
