@@ -1,10 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Globe2, Layers, ShieldCheck } from 'lucide-react';
-import { EcosystemHeroCanvas, type FocusNodeId } from '../components/three/EcosystemHeroCanvas';
+import type { FocusNodeId } from '../components/three/EcosystemHeroCanvas';
 import { BrandSlot } from '../components/BrandSlot';
 import { useLocale } from '../context/LocaleContext';
 import { PUBLIC_CATALOG_PRODUCTS } from '../domain/productCatalog.ts';
+
+const EcosystemHeroCanvas = lazy(() =>
+  import('../components/three/EcosystemHeroCanvas').then((module) => ({
+    default: module.EcosystemHeroCanvas,
+  }))
+);
 
 interface CatalogProduct {
   id: number;
@@ -209,7 +215,15 @@ export const HomePage: React.FC = () => {
           </div>
 
           <div className="h-[380px] min-w-0 sm:h-[440px] lg:col-span-6 lg:h-[520px]">
-            <EcosystemHeroCanvas onSelectProduct={setFocusedNode} />
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center rounded-xl border border-white/10 bg-[#0E121B] text-sm text-slate-400">
+                  Loading interactive 3D ecosystem…
+                </div>
+              }
+            >
+              <EcosystemHeroCanvas onSelectProduct={setFocusedNode} />
+            </Suspense>
           </div>
         </div>
 
