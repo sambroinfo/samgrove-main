@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { MotionConfig } from 'framer-motion';
+import { Analytics } from '@vercel/analytics/react';
 import { AuthProvider } from './context/AuthContext';
 import { LocaleProvider } from './context/LocaleContext';
 import { SiteHeader } from './components/layout/SiteHeader';
@@ -32,6 +33,7 @@ export const App: React.FC = () => {
               </main>
               <SiteFooter />
             </div>
+            <Analytics />
           </BrowserRouter>
         </LocaleProvider>
       </AuthProvider>
