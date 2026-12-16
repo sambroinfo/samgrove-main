@@ -882,12 +882,12 @@ test(
             RAISE EXCEPTION 'Invalid RLS context signature' USING ERRCODE = '42501';
           END IF;
 
-          BEGIN
-            INSERT INTO pg_temp._sec_used_nonces (nonce, expires_at)
-            VALUES (p_nonce, pg_catalog.clock_timestamp() + interval '120 seconds');
-          EXCEPTION WHEN unique_violation THEN
-            RAISE EXCEPTION 'Replayed RLS context nonce rejected' USING ERRCODE = '42501';
-          END;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_temp._sec_used_nonces
+            WHERE nonce = p_nonce AND expires_at >= pg_catalog.clock_timestamp()
+          ) THEN
+            RAISE EXCEPTION 'RLS context nonce was not claimed or has expired' USING ERRCODE = '42501';
+          END IF;
 
           IF p_tenant_id IS NOT NULL AND pg_catalog.btrim(p_tenant_id) <> '' THEN
             v_tenant_uuid := p_tenant_id::uuid;
@@ -932,6 +932,10 @@ test(
                 )
               ) INTO v_ok;
               IF NOT v_ok THEN RAISE EXCEPTION 'DB membership verification failed for tenant_scoped' USING ERRCODE = '42501'; END IF;
+            ELSIF p_mode = 'system_seed' THEN
+              SELECT pg_catalog.pg_has_role(session_user, 'samgrove_security_owner', 'MEMBER')
+                INTO v_ok;
+              IF NOT v_ok THEN RAISE EXCEPTION 'DB identity verification failed for system_seed' USING ERRCODE = '42501'; END IF;
             END IF;
           EXCEPTION WHEN OTHERS THEN
             DELETE FROM pg_temp._sec_gatekeeper_locks
@@ -1190,12 +1194,68 @@ test(
 
       await tempClient.query(`SET search_path TO pg_temp, public`);
 
+      // Exercise the policies as the real non-owner, NOBYPASSRLS application role.
+      // The fixture owner (postgres) creates the temp schema/tables; grant only the
+      // table/sequence/function privileges needed by this isolated test connection.
+      await tempClient.query(`
+        DO $grant$
+        DECLARE
+          v_temp_schema text := pg_catalog.pg_my_temp_schema()::regnamespace::text;
+        BEGIN
+          EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %s TO samgrove_app_runtime', v_temp_schema);
+          EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %s TO samgrove_app_runtime', v_temp_schema);
+          EXECUTE pg_catalog.format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %s TO samgrove_app_runtime', v_temp_schema);
+          EXECUTE pg_catalog.format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %s TO samgrove_app_runtime', v_temp_schema);
+        END
+        $grant$;
+        SET ROLE samgrove_app_runtime;
+      `);
+
+      const claimTestNonce = async (signed: {
+        nonce: string;
+      }): Promise<void> => {
+        await tempClient.query(
+          'DELETE FROM pg_temp._sec_used_nonces WHERE expires_at < pg_catalog.clock_timestamp()'
+        );
+        try {
+          // This query is intentionally outside the protected transaction: nonce
+          // claims must survive a later business-transaction rollback.
+          await tempClient.query(
+            `INSERT INTO pg_temp._sec_used_nonces (nonce, expires_at)
+             VALUES ($1, pg_catalog.clock_timestamp() + interval '120 seconds')`,
+            [signed.nonce]
+          );
+        } catch (error) {
+          if (extractPgErrorCode(error) === '23505') {
+            const replayError = new Error('Replayed RLS context nonce rejected') as Error & { code: string };
+            replayError.code = '42501';
+            throw replayError;
+          }
+          throw error;
+        }
+      };
+
       const signedDbOptions = {
         executor: tempDb,
         signedContext: {
           secret: TEST_SIGNING_SECRET,
           authorizeFunction: 'pg_temp.authorize_tx_context',
         },
+        claimNonce: claimTestNonce,
+      };
+
+      const assertRawQueryRejects = async (
+        query: () => Promise<unknown>,
+        validator: (error: unknown) => boolean
+      ): Promise<void> => {
+        await tempClient.query('BEGIN');
+        await tempClient.query('SAVEPOINT expected_rls_rejection');
+        try {
+          await assert.rejects(query, validator);
+        } finally {
+          await tempClient.query('ROLLBACK TO SAVEPOINT expected_rls_rejection');
+          await tempClient.query('ROLLBACK');
+        }
       };
 
       await t.test('PHASE A: Direct set_config() and SET GUC spoofing cannot bypass RLS', async () => {
@@ -1251,7 +1311,7 @@ test(
         const nowEpoch = Math.floor(Date.now() / 1000);
 
         // Forged signature
-        await assert.rejects(
+        await assertRawQueryRejects(
           () =>
             tempClient.query(
               `SELECT pg_temp.authorize_tx_context('platform_owner', '', '${OWNER_UID}', ${nowEpoch}::bigint, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${'a'.repeat(64)}')`
@@ -1266,7 +1326,7 @@ test(
           nowEpoch - 300,
           'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
         );
-        await assert.rejects(
+        await assertRawQueryRejects(
           () =>
             tempClient.query(
               `SELECT pg_temp.authorize_tx_context($1, $2, $3, $4::bigint, $5, $6)`,
@@ -1296,6 +1356,7 @@ test(
               authorizeFunction: 'pg_temp.authorize_tx_context',
               nonce: replayNonce,
             },
+            claimNonce: claimTestNonce,
           }
         );
 
@@ -1311,6 +1372,7 @@ test(
                   authorizeFunction: 'pg_temp.authorize_tx_context',
                   nonce: replayNonce,
                 },
+                claimNonce: claimTestNonce,
               }
             ),
           (err) => extractPgErrorCode(err) === '42501'
@@ -1548,15 +1610,31 @@ test(
           0
         );
 
+        // The loopback rehearsal database must retain its preflight baseline:
+        // exactly the 27 application tables, all with RLS enabled and FORCE RLS set.
+        // Temporary adversarial fixtures must never create or alter public objects.
         const pubRes = await tempClient.query(`
-          SELECT tablename, rowsecurity
-          FROM pg_tables
-          WHERE schemaname = 'public'
+          SELECT c.relname AS tablename,
+                 c.relrowsecurity AS rowsecurity,
+                 c.relforcerowsecurity AS force_rowsecurity
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind IN ('r', 'p')
+          ORDER BY c.relname
         `);
         assert.equal(pubRes.rows.length, 27);
+        assert.deepEqual(
+          pubRes.rows.map((r) => (r as { tablename: string }).tablename).sort(),
+          [...ALL_27_TABLES].sort()
+        );
         assert.equal(
           pubRes.rows.filter((r) => Boolean((r as { rowsecurity: boolean }).rowsecurity)).length,
-          0
+          27
+        );
+        assert.equal(
+          pubRes.rows.filter((r) => Boolean((r as { force_rowsecurity: boolean }).force_rowsecurity)).length,
+          27
         );
       });
 
@@ -1634,6 +1712,8 @@ test(
         // 3) Empirical PostgreSQL integration verification of seedData.ts runSeed():
         //    Sync serial sequences after explicit-id fixture inserts, populate via runSeed(),
         //    then run runSeed() a second time and assert ZERO INSERT/UPDATE queries execute.
+        // Temporarily return to the migration/admin login for system_seed authorization.
+        await tempClient.query('RESET ROLE');
         await withTenantDb(
           { mode: 'system_seed', isPlatformOwner: true, userUid: 'system-seed' },
           async (tx) => {
@@ -1648,6 +1728,9 @@ test(
         );
 
         const { runSeed } = await import('../server/seedData.ts');
+        // The bootstrap migration path must run as the database admin login, not
+        // the application runtime role used by the adversarial tenant tests.
+        await tempClient.query('RESET ROLE');
         await runSeed(signedDbOptions);
 
         const secondRunMutations: string[] = [];
@@ -1660,7 +1743,10 @@ test(
               : first && typeof first === 'object' && 'text' in first
                 ? String((first as { text: unknown }).text)
                 : '';
-          if (/^\s*(insert|update|delete)\b/i.test(sqlText)) {
+          if (
+            /^\s*(insert|update|delete)\b/i.test(sqlText) &&
+            !/pg_temp\._sec_used_nonces/i.test(sqlText)
+          ) {
             secondRunMutations.push(sqlText.trim().slice(0, 120));
           }
           return rawQuery(...args);
@@ -1671,6 +1757,7 @@ test(
           (tempClient as unknown as { query: (...args: unknown[]) => unknown }).query = rawQuery;
         }
         assert.deepEqual(secondRunMutations, []);
+        await tempClient.query('SET ROLE samgrove_app_runtime');
       });
     } finally {
       await tempClient.end();
