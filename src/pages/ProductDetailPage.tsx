@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Check, Shield } from 'lucide-react';
 import { BrandSlot } from '../components/BrandSlot';
 import { useLocale } from '../context/LocaleContext';
+import { PUBLIC_CATALOG_PRODUCTS } from '../domain/productCatalog.ts';
 
 interface LicensePlan {
   id: number;
@@ -58,7 +59,16 @@ export const ProductDetailPage: React.FC = () => {
         setPlans(data.plans ?? []);
         setError(null);
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load product.'))
+      .catch((err) => {
+        const fallback = PUBLIC_CATALOG_PRODUCTS.find((item) => item.slug === slug);
+        if (fallback) {
+          setProduct(fallback);
+          setPlans([]);
+          setError(null);
+        } else {
+          setError(err instanceof Error ? err.message : 'Unable to load product.');
+        }
+      })
       .finally(() => setLoading(false));
   }, [slug]);
 
@@ -154,8 +164,9 @@ export const ProductDetailPage: React.FC = () => {
         <h2 className="font-display text-2xl font-semibold text-white">
           License Plans & Installation Entitlements
         </h2>
-        <div className="mt-6 grid gap-6 md:grid-cols-3">
-          {plans.map((plan) => (
+        {plans.length > 0 ? (
+          <div className="mt-6 grid gap-6 md:grid-cols-3">
+            {plans.map((plan) => (
             <div
               key={plan.id}
               className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#131824] p-6"
@@ -204,8 +215,13 @@ export const ProductDetailPage: React.FC = () => {
                 Verify Entitlement Policy
               </Link>
             </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <div className="mt-6 rounded-xl border border-white/[0.08] bg-[#131824] p-5 text-sm text-slate-300">
+            Pricing, plan availability, and installation limits are confirmed by SR Tech &amp; Communication during the provisioning review.
+          </div>
+        )}
       </section>
     </div>
   );

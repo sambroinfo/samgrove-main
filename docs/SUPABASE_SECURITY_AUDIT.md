@@ -86,13 +86,13 @@ This update supersedes the earlier audit statements that the migrations and appl
 ### Hosted target and deployment status
 
 - The Supabase project remains unchanged: read-only inspection on 2026-12-17 found **0 public tables and 0 recorded migrations**. Security and performance advisor queries returned no lints for the currently empty application schema; this does not validate the SAMGROVE migrations.
-- The Vercel Preview deployment for `phase-01-completion` at commit `38864de0428475a349f3e5dddd15010f7d4f01b5` is `READY`. Its build log also contains a TypeScript diagnostic, `TS2688: Cannot find type definition file for 'node'`; investigate and clear this diagnostic before calling the deployment fully verified.
+- The Vercel Preview deployment for `phase-01-completion` at commit `5825c82a5986da1b433908c859d317291160d4e9` is `READY`, and the GitHub Vercel status check is successful. Adding explicit `typeRoots: ["./node_modules/@types"]` cleared the previous TypeScript 7 diagnostic; the latest build log contains no `TS2688` error. A Vite chunk-size warning remains (about 1.09 MB uncompressed).
 - The Vercel project does not yet have the SAMGROVE runtime/migration connection variables (`DATABASE_RUNTIME_URL`, `DATABASE_MIGRATION_URL`, `DATABASE_SSL_CA_PATH`) provisioned for the preview branch. The API therefore remains intentionally fail-closed when database-backed routes are called.
 
 ### Remaining gates
 
 1. Run `scripts/run-local-rls-adversarial-tests.ps1` and require the adversarial RLS review to pass with no skipped PostgreSQL security test.
-2. Resolve the Vercel TypeScript diagnostic and verify Preview API routes using an authorized, protected-preview test path.
+2. Verify Preview API routes using an authorized, protected-preview test path.
 3. Complete a separate hosted Supabase-compatible PostgreSQL 17 rehearsal with verified CA TLS, including concurrency/replay and rollback checks plus role/ACL/advisor review.
 4. Provision dedicated runtime credentials and the private RLS HMAC secret only after the rehearsal is approved; keep them in the deployment secret store, never in Git or chat.
 5. The production Supabase project must remain untouched until the above gates are reviewed and a separate explicit operator approval is recorded. Do not set `SAMGROVE_RLS_ENFORCED=true` in production before then.

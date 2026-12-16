@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, Globe2, Layers, ShieldCheck } from 'lucide-re
 import { EcosystemHeroCanvas, type FocusNodeId } from '../components/three/EcosystemHeroCanvas';
 import { BrandSlot } from '../components/BrandSlot';
 import { useLocale } from '../context/LocaleContext';
+import { PUBLIC_CATALOG_PRODUCTS } from '../domain/productCatalog.ts';
 
 interface CatalogProduct {
   id: number;
@@ -20,13 +21,14 @@ interface CatalogProduct {
   basePricingUsd: number;
   supportedDeploymentTypes: string[];
   modules: string[];
+  isFallback?: boolean;
 }
 
 export const HomePage: React.FC = () => {
   const { copy, locale, currency, setLocale, setCurrency, formatPrice } = useLocale();
-  const [products, setProducts] = useState<CatalogProduct[]>([]);
+  const [products, setProducts] = useState<CatalogProduct[]>(PUBLIC_CATALOG_PRODUCTS);
   const [modulesCount, setModulesCount] = useState<number>(30);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [focusedNode, setFocusedNode] = useState<FocusNodeId>('overview');
 
   // Inquiry form state
@@ -43,14 +45,19 @@ export const HomePage: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     fetch('/api/public/catalog')
-      .then((res) => res.json())
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Live catalog is unavailable.');
+        return res.json();
+      })
       .then((data) => {
         if (!mounted) return;
-        setProducts(data.products ?? []);
+        if (Array.isArray(data.products) && data.products.length > 0) {
+          setProducts(data.products);
+        }
         setModulesCount(data.modulesCount ?? 30);
       })
       .catch(() => {
-        if (mounted) setProducts([]);
+        if (mounted) setProducts(PUBLIC_CATALOG_PRODUCTS);
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -330,7 +337,7 @@ export const HomePage: React.FC = () => {
                     <div>
                       <span className="text-xs text-slate-400">Starting Annual / Hybrid</span>
                       <p className="font-mono text-base font-semibold text-white tabular-nums">
-                        {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : formatPrice(product.basePricingBdt, product.basePricingUsd) + ' / mo eq.'}
+                        {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : product.isFallback ? 'Contact for Price' : formatPrice(product.basePricingBdt, product.basePricingUsd) + ' / mo eq.'}
                       </p>
                     </div>
                     <Link
@@ -356,7 +363,7 @@ export const HomePage: React.FC = () => {
               {copy.sections.inquiryTitle}
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-slate-300">
-              Requests are persisted directly into the SAMGROVE Primary Operations workspace in PostgreSQL for review by SR Tech & Communication administrators.
+              Requests are recorded in the SAMGROVE Primary Operations workspace only after the server confirms a successful database write. If the service is unavailable, the form will report that the request was not submitted.
             </p>
             <ul className="mt-6 space-y-2.5 text-sm text-slate-300">
               <li className="flex items-center gap-2">

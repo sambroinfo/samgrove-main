@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 import { BrandSlot } from '../components/BrandSlot';
 import { useLocale } from '../context/LocaleContext';
+import { PUBLIC_CATALOG_PRODUCTS } from '../domain/productCatalog.ts';
 
 interface ProductSummary {
   id: number;
@@ -20,18 +21,27 @@ interface ProductSummary {
   features: string[];
   modules: string[];
   supportedDeploymentTypes: string[];
+  isFallback?: boolean;
 }
 
 export const ProductsPage: React.FC = () => {
   const { locale, formatPrice } = useLocale();
-  const [products, setProducts] = useState<ProductSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [products, setProducts] = useState<ProductSummary[]>(PUBLIC_CATALOG_PRODUCTS);
+  const [loading, setLoading] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
 
   useEffect(() => {
     fetch('/api/public/catalog')
-      .then((res) => res.json())
-      .then((data) => setProducts(data.products ?? []))
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Live catalog is unavailable.');
+        return res.json();
+      })
+      .then((data) => {
+        if (Array.isArray(data.products) && data.products.length > 0) {
+          setProducts(data.products);
+        }
+      })
+      .catch(() => setProducts(PUBLIC_CATALOG_PRODUCTS))
       .finally(() => setLoading(false));
   }, []);
 
@@ -121,7 +131,7 @@ export const ProductsPage: React.FC = () => {
                 <div>
                   <span className="text-xs text-slate-400">Base License</span>
                   <p className="font-mono text-base font-semibold text-white tabular-nums">
-                    {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : formatPrice(product.basePricingBdt, product.basePricingUsd) + ' / mo eq.'}
+                    {product.slug === 'campus-suite' ? 'Custom Pricing - Contact for Price' : product.isFallback ? 'Contact for Price' : formatPrice(product.basePricingBdt, product.basePricingUsd) + ' / mo eq.'}
                   </p>
                 </div>
                 <Link
